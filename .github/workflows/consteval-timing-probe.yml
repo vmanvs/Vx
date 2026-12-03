@@ -1,0 +1,55 @@
+name: Throwaway - type_check time of many variables and assignments
+
+# Builds vxc in release mode and times its type_check phase on the programs
+# that ci-checks/consteval_timing/run.py generates. No tests, no GPU.
+on:
+  push:
+    branches: [ 'probe/consteval-timing' ]
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build LLVM if the cache does not have it
+        id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  timing:
+    name: Time type_check
+    needs: llvm
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Use our own LLVM
+        uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Build vxc
+        run: cargo build --release --bin vxc 2>&1 | tail -n 20
+
+      - name: Time type_check
+        run: python3 ci-checks/consteval_timing/run.py out main=./target/release/vxc
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: consteval-timing
+          path: out/
