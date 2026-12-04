@@ -63,7 +63,8 @@ def type_check_ms(vxc, path):
         sys.exit(f"vxc failed on {path}:\n{result.stderr[-2000:]}")
     for line in result.stderr.splitlines():
         parts = line.split(",")
-        if len(parts) == 3 and parts[0] == "phase" and parts[1] == "type_check":
+        # phase,<name>,<ms>[,<peak MB>]
+        if len(parts) >= 3 and parts[0] == "phase" and parts[1] == "type_check":
             return float(parts[2])
     sys.exit(f"no type_check phase in the output for {path}:\n{result.stderr[-2000:]}")
 
