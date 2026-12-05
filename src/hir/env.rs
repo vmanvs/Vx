@@ -1186,6 +1186,23 @@ impl<'a> TypeChecker<'a> {
         }
         flat
     }
+
+    /// [`Self::consteval_env_for`] for several expressions that are evaluated together.
+    pub(crate) fn consteval_env_for_all(
+        &self,
+        exprs: &[&Expr],
+    ) -> HashMap<crate::symbol::Symbol, Value> {
+        let mut flat = HashMap::new();
+        for expr in exprs {
+            flat.extend(self.consteval_env_for(expr));
+        }
+        flat
+    }
+
+    /// Evaluate `expr` with the compile-time values that the checker knows now.
+    pub(crate) fn eval_with_known_values(&self, expr: &Expr) -> Option<Value> {
+        self.eval_expr(expr, &self.consteval_env_for(expr))
+    }
     pub fn insert(&mut self, name: String, ty: Type) {
         self.refuse_a_variable_with_an_extent_name(&name);
         // A new variable of this name: a move of the old one, or of its fields, says nothing
