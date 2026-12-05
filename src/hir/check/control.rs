@@ -641,7 +641,7 @@ impl<'a> TypeChecker<'a> {
         if !calls_nothing(cond) {
             return None;
         }
-        match self.eval_expr(cond, &self.consteval_snapshot()) {
+        match self.eval_expr(cond, &self.consteval_env_for(cond)) {
             Some(Value::Bool(b)) => Some(b),
             _ => None,
         }
@@ -757,7 +757,7 @@ impl<'a> TypeChecker<'a> {
 
         let mut taken = None;
         if if_expr.is_comptime {
-            let tmp_env = self.consteval_snapshot();
+            let tmp_env = self.consteval_env_for(&if_expr.cond);
             if let Some(Value::Bool(b)) = self.eval_expr(&if_expr.cond, &tmp_env) {
                 taken = Some(b);
                 if b {
