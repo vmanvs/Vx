@@ -751,7 +751,8 @@ impl<'a> TypeChecker<'a> {
                 // Taken before the arguments are checked: checking `&mut a` is what drops
                 // `a`'s compile-time value, so afterwards there is nothing left to run the
                 // call against.
-                let (before, scopes) = self.consteval_before_call(expr);
+                let before = self.consteval_snapshot();
+                let scopes = self.consteval_scopes();
                 let saved_borrows = self.borrows_before_statement();
                 self.value_unused = true;
                 // `v;` reads `v`: it does not move it.
@@ -841,7 +842,12 @@ impl<'a> TypeChecker<'a> {
         self.current_assignment_target = None;
         self.pending_lets.pop();
 
-        let tmp_env = self.consteval_env_for(expr);
+        let mut tmp_env = HashMap::new();
+        for env in &self.consteval.env {
+            for (k, v) in env {
+                tmp_env.insert(k.clone(), v.clone());
+            }
+        }
         if let Some(val) = self.eval_expr(expr, &tmp_env) {
             self.consteval
                 .env
@@ -2950,7 +2956,7 @@ impl<'a> TypeChecker<'a> {
         // leaving the previous value behind, which later reads would report as a certainty.
         match lhs {
             Expr::Identifier(IdentifierExpr { name, span: _ }) => {
-                let tmp_env = self.consteval_env_for(&assigned);
+                let tmp_env = self.consteval_snapshot();
                 let new_val = self.eval_expr(&assigned, &tmp_env);
                 if let Some(scope) = self.consteval_scope_of(name.as_ref()) {
                     let env = &mut self.consteval.env[scope];
@@ -2974,14 +2980,16 @@ impl<'a> TypeChecker<'a> {
                     // literal is refused by code generation; it guards the evaluator from
                     // reporting a stale element if that ever changes.
                     let direct = matches!(&**base, Expr::Identifier(_));
-                    let (index_val, new_val) = if direct {
-                        let tmp_env = self.consteval_env_for_all(&[&**index, &assigned]);
-                        (
-                            self.eval_expr(index, &tmp_env),
-                            self.eval_expr(&assigned, &tmp_env),
-                        )
+                    let tmp_env = self.consteval_snapshot();
+                    let index_val = if direct {
+                        self.eval_expr(index, &tmp_env)
                     } else {
-                        (None, None)
+                        None
+                    };
+                    let new_val = if direct {
+                        self.eval_expr(&assigned, &tmp_env)
+                    } else {
+                        None
                     };
                     if let Some(scope) = self.consteval_scope_of(root.as_ref()) {
                         let env = &mut self.consteval.env[scope];
@@ -3009,27 +3017,6 @@ impl<'a> TypeChecker<'a> {
             _ => {}
         }
         in_place
-    }
-
-    /// What `settle_mut_borrow_call` needs, read before a call statement is checked: the
-    /// compile-time values of the names in `expr`, and the scope of each. Both are empty
-    /// outside a `comptime` block, because only there is the call followed.
-    pub(crate) fn consteval_before_call(
-        &self,
-        expr: &Expr,
-    ) -> (
-        HashMap<crate::symbol::Symbol, Value>,
-        HashMap<crate::symbol::Symbol, usize>,
-    ) {
-        if self.consteval.comptime_depth == 0 {
-            return Default::default();
-        }
-        let before = self.consteval_env_for(expr);
-        let scopes = before
-            .keys()
-            .filter_map(|name| Some((name.clone(), self.consteval_scope_of(name.as_ref())?)))
-            .collect();
-        (before, scopes)
     }
 
     /// Which constant scope each known name currently lives in, innermost winning.
@@ -3380,7 +3367,12 @@ impl<'a> TypeChecker<'a> {
         if self.consteval.comptime_depth > 0 && !is_verified {
             return;
         }
-        let tmp_env = self.consteval_env_for(expr);
+        let mut tmp_env = HashMap::new();
+        for env in &self.consteval.env {
+            for (k, v) in env {
+                tmp_env.insert(k.clone(), v.clone());
+            }
+        }
         // Each assert has its own loop budget. Each evaluation has its own call budget.
         let outer_steps = self.consteval.loop_steps.replace(0);
         let eval_res = self.eval_expr(expr, &tmp_env);
@@ -4038,7 +4030,7 @@ impl<'a> TypeChecker<'a> {
                     let (a, b) = (*a, *b);
                     let range = operand_ty
                         .as_ref()
-                        .and_then(ComptimeInterpreter::integer_range)
+                        .and_then(ComptimeInterpreter::arithmetic_range)
                         .unwrap_or(crate::hir::comptime_interpreter::I64_RANGE);
                     return match op {
                         BinaryOp::Add

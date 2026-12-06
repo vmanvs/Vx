@@ -54,6 +54,10 @@ struct ReborrowPlan {
     /// (arg index, base) for each raw pointer passed by value. It borrows nothing; the result
     /// holds what it holds.
     ptr_args: Vec<(usize, String)>,
+    /// (arg index, base) for each argument whose parameter type names a type parameter that the
+    /// result type names too: `t` of `fn vid<T>(t : T) -> T`. When the argument can hold a
+    /// reference, the result can be it.
+    generic_args: Vec<(usize, String)>,
     /// The callee is an `extern`, whose body the checker cannot see.
     is_extern: bool,
 }
@@ -538,6 +542,11 @@ impl<'a> TypeChecker<'a> {
         let mut borrowed_before = std::collections::HashSet::new();
         let mut held_args = Vec::new();
         let mut ptr_args = Vec::new();
+        let mut generic_args = Vec::new();
+        let ret_params = callee_sig
+            .as_ref()
+            .map(|(_, ret)| ret.generic_params())
+            .unwrap_or_default();
         let is_extern = self
             .env
             .externs
@@ -589,6 +598,11 @@ impl<'a> TypeChecker<'a> {
                             held_args.push((i, id.name.to_string()));
                         }
                     }
+                    Some(pty) if pty.generic_params().iter().any(|p| ret_params.contains(p)) => {
+                        if let Some((base, _)) = Self::arg_reborrow_base(arg) {
+                            generic_args.push((i, base));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -606,6 +620,7 @@ impl<'a> TypeChecker<'a> {
             borrowed_before,
             held_args,
             ptr_args,
+            generic_args,
             is_extern,
         }
     }
@@ -885,6 +900,16 @@ impl<'a> TypeChecker<'a> {
                 "an extern's result must hold what each of its pointer arguments holds"
             );
             if holds(*i) {
+                if let Some(target) = self.current_assignment_target.clone() {
+                    self.borrow
+                        .copy_borrows_through(base, &target, self.scopes.len());
+                }
+            }
+        }
+        // `let g = vid(f)` with `fn vid<T>(t : T) -> T`: when `f` is a reference or a closure
+        // that holds one, `g` can be `f`, so it holds what `f` holds.
+        for (i, base) in &plan.generic_args {
+            if self.type_can_hold_reference(&arg_types[*i]) {
                 if let Some(target) = self.current_assignment_target.clone() {
                     self.borrow
                         .copy_borrows_through(base, &target, self.scopes.len());
@@ -2350,7 +2375,7 @@ impl<'a> TypeChecker<'a> {
         if self.consteval.comptime_depth > 0 {
             return;
         }
-        let env = self.consteval_env_for(expr);
+        let env = self.consteval_snapshot();
         let folded = self
             .eval_expr(expr, &env)
             .and_then(|value| Self::value_to_expr(&value, span));
@@ -2537,7 +2562,7 @@ impl<'a> TypeChecker<'a> {
             if matches!(&**expr, Expr::Number(_)) {
                 continue;
             }
-            let mut env = self.consteval_env_for(expr);
+            let mut env = self.consteval_snapshot();
             self.add_const_ints(expr, &mut env);
             let Some(value) = self.eval_expr(expr, &env).and_then(|v| match v {
                 Value::Int(i) => Some(i.to_string()),
@@ -3284,6 +3309,7 @@ impl<'a> TypeChecker<'a> {
                     | ElementType::U32
                     | ElementType::U64
                     | ElementType::U128
+                    | ElementType::U256
             ),
             Type::Tensor(e, _, _) => matches!(
                 e,
@@ -3402,13 +3428,19 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         }
+        let mut env = HashMap::new();
+        for scope in &self.consteval.env {
+            for (k, v) in scope {
+                env.insert(k.clone(), v.clone());
+            }
+        }
         for (i, (dim, extent)) in dims.iter().zip(&list.elements).enumerate() {
             // An extent of the type that does not evaluate is a run-time value, such as `k` in
             // `Tensor<f32, [?, k]>`, so the checker cannot compare it.
-            let Some(want) = dim.as_static().and_then(|e| self.eval_with_known_values(e)) else {
+            let Some(want) = dim.as_static().and_then(|e| self.eval_expr(e, &env)) else {
                 continue;
             };
-            if self.eval_with_known_values(extent).as_ref() != Some(&want) {
+            if self.eval_expr(extent, &env).as_ref() != Some(&want) {
                 let want = match want {
                     Value::Int(n) => n.to_string(),
                     other => format!("{other:?}"),
@@ -3515,9 +3547,15 @@ impl<'a> TypeChecker<'a> {
             // the type was written down, and handing back a different one is how a shape nobody
             // can read comes to be trusted by a later check. A const generic does evaluate.
             if let (false, Type::Tensor(_, dims, _)) = (dynamic, ty) {
+                let mut env = HashMap::new();
+                for scope in &self.consteval.env {
+                    for (k, v) in scope {
+                        env.insert(k.clone(), v.clone());
+                    }
+                }
                 if !dims.iter().all(|d| {
                     d.as_static()
-                        .is_some_and(|e| self.eval_with_known_values(e).is_some())
+                        .is_some_and(|e| self.eval_expr(e, &env).is_some())
                 }) {
                     self.errors.push(
                         "a Tensor's shape is part of its type, so every extent has to be known \
@@ -3637,10 +3675,16 @@ impl<'a> TypeChecker<'a> {
             // `?`: recording `[n, 3]` as static would let later checks read an extent that does
             // not exist yet, which is what W1029 warns about. A const-generic dimension does
             // evaluate, so `Tensor<f32, [N, N]>` stays statically shaped. (Vx#399)
+            let mut env = HashMap::new();
+            for scope in &self.consteval.env {
+                for (k, v) in scope {
+                    env.insert(k.clone(), v.clone());
+                }
+            }
             let dims = dims
                 .into_iter()
                 .map(|d| {
-                    if self.eval_with_known_values(&d).is_some() {
+                    if self.eval_expr(&d, &env).is_some() {
                         Dim::Static(d)
                     } else {
                         Dim::Dyn(None)
@@ -3848,11 +3892,17 @@ impl<'a> TypeChecker<'a> {
                 // applies: a view whose extents evaluate at compile time is statically
                 // shaped, and one over run-time extents has `?` there (Vx#399).
                 Some(e) => {
+                    let mut env = HashMap::new();
+                    for scope in &self.consteval.env {
+                        for (k, v) in scope {
+                            env.insert(k.clone(), v.clone());
+                        }
+                    }
                     let dims = match args.get(1..rank + 1) {
                         Some(ext) => ext
                             .iter()
                             .map(|a| {
-                                if self.eval_with_known_values(a).is_some() {
+                                if self.eval_expr(a, &env).is_some() {
                                     Dim::Static(a.clone())
                                 } else {
                                     Dim::Dyn(None)

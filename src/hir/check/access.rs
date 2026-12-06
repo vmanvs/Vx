@@ -135,23 +135,13 @@ impl<'a> TypeChecker<'a> {
                 return report(self, "has a value whose type differs from the declared one");
             }
             if !float_literal && !is_float {
-                if let Some((min, max)) =
-                    crate::hir::comptime_interpreter::ComptimeInterpreter::integer_range(&elem)
-                {
-                    match n.value.parse::<i128>() {
-                        Ok(v) => {
-                            let v = if negative { -v } else { v };
-                            if v < min || v > max {
-                                return report(
-                                    self,
-                                    "has a value that does not fit its declared type",
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            return report(self, "has a value that does not fit its declared type");
-                        }
-                    }
+                let value = if negative {
+                    format!("-{}", n.value)
+                } else {
+                    n.value.to_string()
+                };
+                if elem.accepts_integer_literal(&value) == Some(false) {
+                    return report(self, "has a value that does not fit its declared type");
                 }
             }
             let value = if negative {
@@ -1467,8 +1457,7 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        // Every name read below is a name in `idx`.
-        let env = self.consteval_env_for(idx);
+        let env = self.consteval_snapshot();
         if matches!(self.eval_expr(idx, &env), Some(Value::Int(_))) {
             return;
         }
@@ -1920,7 +1909,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 if !self.speculating && !type_reported {
-                    let tmp_env = self.consteval_env_for_all(&[&**obj, &**idx]);
+                    let tmp_env = self.consteval_snapshot();
                     if let (Some(Value::Array(items)), Some(index_val)) =
                         (self.eval_expr(obj, &tmp_env), self.eval_expr(idx, &tmp_env))
                     {
