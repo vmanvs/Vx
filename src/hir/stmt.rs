@@ -751,8 +751,7 @@ impl<'a> TypeChecker<'a> {
                 // Taken before the arguments are checked: checking `&mut a` is what drops
                 // `a`'s compile-time value, so afterwards there is nothing left to run the
                 // call against.
-                let before = self.consteval_snapshot();
-                let scopes = self.consteval_scopes();
+                let (before, scopes) = self.consteval_before_call(expr);
                 let saved_borrows = self.borrows_before_statement();
                 self.value_unused = true;
                 // `v;` reads `v`: it does not move it.
@@ -2951,7 +2950,7 @@ impl<'a> TypeChecker<'a> {
         // leaving the previous value behind, which later reads would report as a certainty.
         match lhs {
             Expr::Identifier(IdentifierExpr { name, span: _ }) => {
-                let tmp_env = self.consteval_snapshot();
+                let tmp_env = self.consteval_env_for(&assigned);
                 let new_val = self.eval_expr(&assigned, &tmp_env);
                 if let Some(scope) = self.consteval_scope_of(name.as_ref()) {
                     let env = &mut self.consteval.env[scope];
@@ -2975,16 +2974,14 @@ impl<'a> TypeChecker<'a> {
                     // literal is refused by code generation; it guards the evaluator from
                     // reporting a stale element if that ever changes.
                     let direct = matches!(&**base, Expr::Identifier(_));
-                    let tmp_env = self.consteval_snapshot();
-                    let index_val = if direct {
-                        self.eval_expr(index, &tmp_env)
+                    let (index_val, new_val) = if direct {
+                        let tmp_env = self.consteval_env_for_all(&[&**index, &assigned]);
+                        (
+                            self.eval_expr(index, &tmp_env),
+                            self.eval_expr(&assigned, &tmp_env),
+                        )
                     } else {
-                        None
-                    };
-                    let new_val = if direct {
-                        self.eval_expr(&assigned, &tmp_env)
-                    } else {
-                        None
+                        (None, None)
                     };
                     if let Some(scope) = self.consteval_scope_of(root.as_ref()) {
                         let env = &mut self.consteval.env[scope];
@@ -3012,6 +3009,27 @@ impl<'a> TypeChecker<'a> {
             _ => {}
         }
         in_place
+    }
+
+    /// What `settle_mut_borrow_call` needs, read before a call statement is checked: the
+    /// compile-time values of the names in `expr`, and the scope of each. Both are empty
+    /// outside a `comptime` block, because only there is the call followed.
+    pub(crate) fn consteval_before_call(
+        &self,
+        expr: &Expr,
+    ) -> (
+        HashMap<crate::symbol::Symbol, Value>,
+        HashMap<crate::symbol::Symbol, usize>,
+    ) {
+        if self.consteval.comptime_depth == 0 {
+            return Default::default();
+        }
+        let before = self.consteval_env_for(expr);
+        let scopes = before
+            .keys()
+            .filter_map(|name| Some((name.clone(), self.consteval_scope_of(name.as_ref())?)))
+            .collect();
+        (before, scopes)
     }
 
     /// Which constant scope each known name currently lives in, innermost winning.
