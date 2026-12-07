@@ -1457,7 +1457,8 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let env = self.consteval_snapshot();
+        // Every name read below is a name in `idx`.
+        let env = self.consteval_env_for(idx);
         if matches!(self.eval_expr(idx, &env), Some(Value::Int(_))) {
             return;
         }
@@ -1909,7 +1910,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 if !self.speculating && !type_reported {
-                    let tmp_env = self.consteval_snapshot();
+                    let tmp_env = self.consteval_env_for_all(&[&**obj, &**idx]);
                     if let (Some(Value::Array(items)), Some(index_val)) =
                         (self.eval_expr(obj, &tmp_env), self.eval_expr(idx, &tmp_env))
                     {
