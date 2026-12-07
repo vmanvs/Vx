@@ -1574,7 +1574,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let (mut lo, mut hi) = (None::<i64>, None::<i64>);
-        for c in &self.consteval.constraints {
+        for c in self.consteval.constraints.iter() {
             let Expr::RelationalOp(r) = c else { continue };
             let Expr::Identifier(l) = &*r.lhs else {
                 continue;

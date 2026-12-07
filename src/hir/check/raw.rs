@@ -1353,11 +1353,9 @@ impl<'a> TypeChecker<'a> {
     /// Overwrite each prover fact that names `name`, as `neutralize_facts_mentioning` does, but
     /// keep the pointer facts.
     pub(crate) fn forget_value_facts_about(&mut self, name: &str) {
-        for c in self.consteval.constraints.iter_mut() {
-            if expr_mentions(c, name) {
-                *c = neutral_fact();
-            }
-        }
+        self.consteval
+            .constraints
+            .rewrite_each_naming(name, |_| neutral_fact());
     }
 
     /// Overwrite each prover fact that names any of `names`, as `forget_value_facts_about` does.
@@ -1367,11 +1365,9 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         names: &std::collections::HashSet<crate::symbol::Symbol>,
     ) {
-        for c in self.consteval.constraints.iter_mut() {
-            if expr_mentions_any(c, names) {
-                *c = neutral_fact();
-            }
-        }
+        self.consteval
+            .constraints
+            .end_each(|c| expr_mentions_any(c, names));
     }
 
     /// Before an assignment to the integer variable `place`: gives the old value a new name,
@@ -1397,16 +1393,15 @@ impl<'a> TypeChecker<'a> {
         let old = self.old_values.new_name(int, place);
         let x = id.name.as_ref();
         let names = std::collections::HashMap::from([(id.name.clone(), old)]);
-        // Only a fact that names `x` changes, so a long run of assignments does not copy every
+        // Only a fact that names `x` changes, so a long run of assignments does not visit every
         // fact at each one.
-        for c in self.consteval.constraints.iter_mut() {
-            if expr_mentions(c, x) {
-                *c = crate::hir::prover::substitute_names(c, &names);
-                if expr_mentions(c, x) {
-                    *c = no_fact();
-                }
+        self.consteval.constraints.rewrite_each_naming(x, |c| {
+            let renamed = crate::hir::prover::substitute_names(c, &names);
+            match expr_mentions(&renamed, x) {
+                true => no_fact(),
+                false => renamed,
             }
-        }
+        });
         Some(names)
     }
 
@@ -1433,14 +1428,15 @@ impl<'a> TypeChecker<'a> {
             return None;
         }
         let old = self.old_values.new_name(int, place);
-        for c in self.consteval.constraints.iter_mut() {
-            if expr_mentions(c, root.as_ref()) {
-                *c = substitute_field(c, &root, &path, &old);
-                if names_more_than_other_fields(c, &root, &path) {
-                    *c = no_fact();
+        self.consteval
+            .constraints
+            .rewrite_each_naming(root.as_ref(), |c| {
+                let renamed = substitute_field(c, &root, &path, &old);
+                match names_more_than_other_fields(&renamed, &root, &path) {
+                    true => no_fact(),
+                    false => renamed,
                 }
-            }
-        }
+            });
         self.pointer_facts.forget(root.as_ref());
         let fact = crate::hir::prover::is_modelled(value).then(|| {
             Expr::RelationalOp(RelationalOpExpr {
@@ -1513,7 +1509,7 @@ impl<'a> TypeChecker<'a> {
         std::collections::HashSet<String>,
     ) {
         let mut in_facts = std::collections::HashSet::new();
-        for fact in &self.consteval.constraints {
+        for fact in self.consteval.constraints.iter() {
             crate::syntax::visit_expr(fact, &mut |e| {
                 if let Expr::Identifier(id) = e {
                     in_facts.insert(id.name.to_string());
@@ -1827,25 +1823,36 @@ pub(crate) fn expr_mentions_any(
     found
 }
 
+/// Whether `e` names the variable `name`. An expression that `any_name` does not look into may
+/// name any variable, so the answer for it is true.
 pub(crate) fn expr_mentions(e: &Expr, name: &str) -> bool {
+    any_name(e, &mut |n| n.is_none_or(|n| n.as_ref() == name))
+}
+
+/// Calls `f` with each name in `e` until `f` returns true, and returns whether it did. `f` gets
+/// `None` for a kind of expression that this function does not look into.
+pub(crate) fn any_name(
+    e: &Expr,
+    f: &mut dyn FnMut(Option<&crate::symbol::Symbol>) -> bool,
+) -> bool {
     match e {
-        Expr::Identifier(id) => id.name.as_ref() == name,
+        Expr::Identifier(id) => f(Some(&id.name)),
         Expr::Number(_) | Expr::StringLiteral(_) | Expr::MemorySpace(_) | Expr::Topology(_) => {
             false
         }
-        Expr::EnumVariant(ev) => ev.payload.iter().flatten().any(|a| expr_mentions(a, name)),
-        Expr::FunctionCall(fc) => fc.args.iter().any(|a| expr_mentions(a, name)),
-        Expr::BinaryOp(b) => expr_mentions(&b.lhs, name) || expr_mentions(&b.rhs, name),
-        Expr::RelationalOp(r) => expr_mentions(&r.lhs, name) || expr_mentions(&r.rhs, name),
-        Expr::LogicalOp(l) => expr_mentions(&l.lhs, name) || expr_mentions(&l.rhs, name),
-        Expr::UnaryOp(u) => expr_mentions(&u.expr, name),
-        Expr::Borrow(b) => expr_mentions(&b.expr, name),
-        Expr::Dereference(d) => expr_mentions(&d.expr, name),
-        Expr::MemberAccess(m) => expr_mentions(&m.base, name),
-        Expr::IndexAccess(ix) => expr_mentions(&ix.base, name) || expr_mentions(&ix.index, name),
-        Expr::Range(r) => expr_mentions(&r.start, name) || expr_mentions(&r.end, name),
-        Expr::AsCast(c) => expr_mentions(&c.expr, name),
-        _ => true,
+        Expr::EnumVariant(ev) => ev.payload.iter().flatten().any(|a| any_name(a, f)),
+        Expr::FunctionCall(fc) => fc.args.iter().any(|a| any_name(a, f)),
+        Expr::BinaryOp(b) => any_name(&b.lhs, f) || any_name(&b.rhs, f),
+        Expr::RelationalOp(r) => any_name(&r.lhs, f) || any_name(&r.rhs, f),
+        Expr::LogicalOp(l) => any_name(&l.lhs, f) || any_name(&l.rhs, f),
+        Expr::UnaryOp(u) => any_name(&u.expr, f),
+        Expr::Borrow(b) => any_name(&b.expr, f),
+        Expr::Dereference(d) => any_name(&d.expr, f),
+        Expr::MemberAccess(m) => any_name(&m.base, f),
+        Expr::IndexAccess(ix) => any_name(&ix.base, f) || any_name(&ix.index, f),
+        Expr::Range(r) => any_name(&r.start, f) || any_name(&r.end, f),
+        Expr::AsCast(c) => any_name(&c.expr, f),
+        _ => f(None),
     }
 }
 
