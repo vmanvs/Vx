@@ -434,43 +434,39 @@ impl<'a> TypeChecker<'a> {
     /// Only the operator shapes facts are built from are walked; anything else is
     /// returned as written.
     pub(crate) fn fold_raw_extent(&self, e: &Expr) -> Expr {
+        let mut folded = e.clone();
+        self.fold_raw_extent_in_place(&mut folded);
+        folded
+    }
+
+    /// Changes `e` in place, so a long sum is not copied again at each `+`.
+    fn fold_raw_extent_in_place(&self, e: &mut Expr) {
         match e {
             Expr::FunctionCall(fc) if fc.name.as_ref() == "raw::extent" && fc.args.len() == 1 => {
                 if let Expr::Identifier(id) = &fc.args[0] {
                     if let Some((ty, _)) = self.lookup(id.name.as_ref()) {
                         if let Some((_, dims, _)) = Self::as_tensor_operand(ty) {
                             if let Some(n) = Self::static_extent_of_dims(dims) {
-                                return Self::number_expr(n as i64);
+                                *e = Self::number_expr(n as i64);
                             }
                         }
                     }
                 }
-                e.clone()
             }
             Expr::BinaryOp(b) => {
-                let mut b = b.clone();
-                b.lhs = Box::new(self.fold_raw_extent(&b.lhs));
-                b.rhs = Box::new(self.fold_raw_extent(&b.rhs));
-                Expr::BinaryOp(b)
+                self.fold_raw_extent_in_place(&mut b.lhs);
+                self.fold_raw_extent_in_place(&mut b.rhs);
             }
             Expr::RelationalOp(r) => {
-                let mut r = r.clone();
-                r.lhs = Box::new(self.fold_raw_extent(&r.lhs));
-                r.rhs = Box::new(self.fold_raw_extent(&r.rhs));
-                Expr::RelationalOp(r)
+                self.fold_raw_extent_in_place(&mut r.lhs);
+                self.fold_raw_extent_in_place(&mut r.rhs);
             }
             Expr::LogicalOp(l) => {
-                let mut l = l.clone();
-                l.lhs = Box::new(self.fold_raw_extent(&l.lhs));
-                l.rhs = Box::new(self.fold_raw_extent(&l.rhs));
-                Expr::LogicalOp(l)
+                self.fold_raw_extent_in_place(&mut l.lhs);
+                self.fold_raw_extent_in_place(&mut l.rhs);
             }
-            Expr::UnaryOp(u) => {
-                let mut u = u.clone();
-                u.expr = Box::new(self.fold_raw_extent(&u.expr));
-                Expr::UnaryOp(u)
-            }
-            _ => e.clone(),
+            Expr::UnaryOp(u) => self.fold_raw_extent_in_place(&mut u.expr),
+            _ => {}
         }
     }
 
@@ -2478,5 +2474,60 @@ impl<'a> TypeChecker<'a> {
         };
         let (a, b) = (lit(&r.start)?, lit(&r.end)?);
         Some(if b > a { (b - a) as u64 } else { 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `raw::extent(t)` becomes a number on each side of each operator.
+    #[test]
+    fn the_extent_of_a_tensor_becomes_a_number_inside_operators() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let number = TypeChecker::number_expr;
+        let dims = vec![Dim::Static(number(2)), Dim::Static(number(3))];
+        checker.insert("t".into(), Type::Tensor(ElementType::F32, dims, None));
+
+        let span = Span::default;
+        let t = Expr::Identifier(IdentifierExpr::new("t".into(), span()));
+        let extent = Expr::FunctionCall(FunctionCallExpr::new(
+            "raw::extent".into(),
+            None,
+            vec![t],
+            span(),
+        ));
+        let binary = |l: &Expr, r: &Expr| {
+            let (l, r) = (Box::new(l.clone()), Box::new(r.clone()));
+            Expr::BinaryOp(BinaryOpExpr::new(l, BinaryOp::Sub, r, span()))
+        };
+        let relational = |l: &Expr, r: &Expr| {
+            let (l, r) = (Box::new(l.clone()), Box::new(r.clone()));
+            Expr::RelationalOp(RelationalOpExpr::new(l, RelationalOp::Lt, r, span()))
+        };
+        let logical = |l: &Expr, r: &Expr| {
+            let (l, r) = (Box::new(l.clone()), Box::new(r.clone()));
+            Expr::LogicalOp(LogicalOpExpr::new(l, LogicalOp::And, r, span()))
+        };
+        let negative =
+            |e: &Expr| Expr::UnaryOp(UnaryOpExpr::new(UnaryOp::Neg, Box::new(e.clone()), span()));
+
+        let (one, six) = (number(1), number(6));
+        assert_eq!(checker.fold_raw_extent(&extent), six);
+        for (before, after) in [
+            (binary(&extent, &one), binary(&six, &one)),
+            (binary(&one, &extent), binary(&one, &six)),
+            (relational(&extent, &one), relational(&six, &one)),
+            (relational(&one, &extent), relational(&one, &six)),
+            (logical(&extent, &one), logical(&six, &one)),
+            (logical(&one, &extent), logical(&one, &six)),
+            (negative(&extent), negative(&six)),
+        ] {
+            assert_eq!(checker.fold_raw_extent(&before), after);
+        }
     }
 }

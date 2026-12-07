@@ -50,6 +50,7 @@ mod integration_test {
     mod manifest_test;
     mod memory_algebra_axioms;
     mod memory_algebra_fleet;
+    mod memory_of_a_long_sum;
     mod metadata_test;
     mod missing_solver_test;
     mod mlir_diagnostic_test;
