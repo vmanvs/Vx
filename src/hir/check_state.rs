@@ -86,7 +86,7 @@ pub struct ConstEvalState {
     /// Scoped constant bindings, innermost last.
     pub env: Vec<HashMap<Symbol, Value>>,
     /// Constraints collected while checking the current function.
-    pub constraints: Vec<Expr>,
+    pub constraints: crate::hir::facts::Facts,
     /// The current function's `ensures`, which each `return` must satisfy.
     pub current_ensures: Vec<Expr>,
     /// How many calls deep the evaluator currently is. A `Cell` because evaluation runs
@@ -729,7 +729,7 @@ impl Default for ConstEvalState {
             // One scope open from the start, matching `TypeChecker::scopes`. Deriving `Default`
             // would start with none, and the first `let` would have nowhere to bind.
             env: vec![HashMap::new()],
-            constraints: Vec::new(),
+            constraints: Default::default(),
             current_ensures: Vec::new(),
             call_depth: std::cell::Cell::new(0),
             depth_exceeded: std::cell::Cell::new(false),

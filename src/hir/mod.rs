@@ -19,6 +19,7 @@ mod comptime_interpreter;
 pub mod decl_check;
 pub mod env;
 pub mod expr;
+pub mod facts;
 pub mod farkas;
 pub mod flatten;
 pub mod frees;

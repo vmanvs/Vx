@@ -781,7 +781,7 @@ impl<'a> TypeChecker<'a> {
         // The prover's facts follow the paths: the `then` branch knows the condition and the
         // `else` branch its negation, and what a branch learns ends with it.
         let start = BranchStart {
-            facts: self.consteval.constraints.clone(),
+            facts: self.consteval.constraints.to_vec(),
             old_value_count: self.old_values.len(),
         };
         let facts_before = start.facts.len();
@@ -820,7 +820,9 @@ impl<'a> TypeChecker<'a> {
         let then_facts = self.consteval.constraints.split_off(facts_before);
         // An assignment in the `then` branch renames the facts from before the `if` in place, so
         // the `else` branch starts from a copy of them.
-        let then_prefix = std::mem::replace(&mut self.consteval.constraints, start.facts.clone());
+        let then_prefix =
+            std::mem::replace(&mut self.consteval.constraints, start.facts.clone().into())
+                .into_vec();
         let pointers_then = std::mem::replace(&mut self.pointer_facts, pointers_before);
         if let Some(c) = &cond_fact {
             self.consteval
@@ -943,7 +945,7 @@ impl<'a> TypeChecker<'a> {
             (false, true) => pointers_then,
             _ => pointers_then.join(&pointers_else),
         };
-        let else_prefix = std::mem::take(&mut self.consteval.constraints);
+        let else_prefix = std::mem::take(&mut self.consteval.constraints).into_vec();
         let ends = [
             BranchEnd {
                 before: then_prefix,
@@ -961,7 +963,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|(_, ends_early)| !ends_early)
             .map(|(end, _)| end)
             .collect();
-        self.consteval.constraints = facts_after_branches(start, reaching, &self.old_values);
+        self.consteval.constraints = facts_after_branches(start, reaching, &self.old_values).into();
         let joined = match (marks_after_then, marks_after_else) {
             (Some(a), Some(b)) => Self::union_moved(a, b),
             (Some(a), None) | (None, Some(a)) => a,
@@ -1677,7 +1679,7 @@ impl<'a> TypeChecker<'a> {
                 let mut joined: Option<Vec<std::collections::HashSet<String>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.
                 let start = BranchStart {
-                    facts: self.consteval.constraints.clone(),
+                    facts: self.consteval.constraints.to_vec(),
                     old_value_count: self.old_values.len(),
                 };
                 let facts_before = start.facts.len();
@@ -1709,7 +1711,7 @@ impl<'a> TypeChecker<'a> {
                     self.pointer_facts = pointers_before.clone();
                     // An arm renames the facts from before the `match` in place, so each arm
                     // starts from a copy of them.
-                    self.consteval.constraints = start.facts.clone();
+                    self.consteval.constraints = start.facts.clone().into();
                     self.restore_moved(marks_before.clone());
                     if i > 0 {
                         arm_borrows.extend(self.borrow.next_branch(&borrows_before));
@@ -1810,7 +1812,7 @@ impl<'a> TypeChecker<'a> {
                     every_arm_ends &= self.branch_ends_early(&arm.body);
                     if !self.branch_ends_early(&arm.body) {
                         values_after_arms.push(self.consteval.env.clone());
-                        let mut before = std::mem::take(&mut self.consteval.constraints);
+                        let mut before = std::mem::take(&mut self.consteval.constraints).into_vec();
                         let learned = before.split_off(facts_before);
                         ends_after.push(BranchEnd { before, learned });
                         let arm_pointers = std::mem::take(&mut self.pointer_facts);
@@ -1876,7 +1878,7 @@ impl<'a> TypeChecker<'a> {
                     ends_after.clear();
                 }
                 self.consteval.constraints =
-                    facts_after_branches(start, ends_after, &self.old_values);
+                    facts_after_branches(start, ends_after, &self.old_values).into();
 
                 // Coverage. An enum or a `bool` can be enumerated, so a missing case is a fact
                 // about the match wherever it sits: the uncovered value falls through, and if

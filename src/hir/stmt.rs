@@ -2033,20 +2033,28 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         let var = lp.next.as_ref().map(|(var, _)| var.to_string());
-        let facts = self.consteval.constraints.clone();
         let mentions_renamed = |c: &Expr| {
             renamed
                 .keys()
                 .any(|n| crate::hir::check::raw::expr_mentions(c, n.as_ref()))
         };
-        for c in self.consteval.constraints.iter_mut() {
-            if mentions_renamed(c) {
-                *c = crate::hir::prover::substitute_names(c, &renamed);
-                if mentions_renamed(c) {
-                    *c = crate::hir::check::raw::no_fact();
-                }
+        let with_new_names = |c: &Expr| {
+            if !mentions_renamed(c) {
+                return c.clone();
             }
-        }
+            let c = crate::hir::prover::substitute_names(c, &renamed);
+            match mentions_renamed(&c) {
+                true => crate::hir::check::raw::no_fact(),
+                false => c,
+            }
+        };
+        let for_the_next_pass: Vec<Expr> = self
+            .consteval
+            .constraints
+            .iter()
+            .map(with_new_names)
+            .collect();
+        let facts = std::mem::replace(&mut self.consteval.constraints, for_the_next_pass.into());
         self.consteval.constraints.extend(next_fact);
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
@@ -3679,7 +3687,7 @@ impl<'a> TypeChecker<'a> {
             && cache
                 .facts
                 .iter()
-                .zip(&self.consteval.constraints)
+                .zip(self.consteval.constraints.iter())
                 .all(|(a, b)| a == b)
             && cache
                 .types
@@ -5055,7 +5063,10 @@ mod proof_cache_tests {
             assert_eq!(checker.proof_cache.as_ref().unwrap().warnings, ["marker"]);
             let b = prover.lower_term(&condition("b"), &|_| None).unwrap();
             assert!(prover.has_fact(&b), "the new fact must be lowered");
-            checker.consteval.constraints[0] = condition("c");
+            checker
+                .consteval
+                .constraints
+                .rewrite_each_naming("a", |_| condition("c"));
             let (mut prover, _) = checker.cached_proof_facts(false);
             let a = prover.lower_term(&condition("a"), &|_| None).unwrap();
             assert!(!prover.has_fact(&a), "a rewritten fact must be removed");
@@ -5067,7 +5078,7 @@ mod proof_cache_tests {
         with_checker(|checker| {
             checker.consteval.constraints.push(condition("a"));
             checker.cached_proof_facts(false);
-            checker.consteval.constraints.clear();
+            checker.consteval.constraints.truncate(0);
             let (mut prover, _) = checker.cached_proof_facts(false);
             let a = prover.lower_term(&condition("a"), &|_| None).unwrap();
             assert!(!prover.has_fact(&a), "a removed fact must not survive");
