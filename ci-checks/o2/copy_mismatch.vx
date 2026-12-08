@@ -1,0 +1,21 @@
+import std::tensor;
+
+fn ones(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = ones(4, 2);
+  let mut b = ones(2, 2);
+  b.copy(&a);
+  println!("{}", b[0][0]);
+  return 0;
+}

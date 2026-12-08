@@ -1,0 +1,38 @@
+name: Throwaway - check the sizes of tensors at run time
+on:
+  push:
+    branches: [ 'probe/consteval-timing' ]
+env:
+  VX_VERSION_WITH_COMMIT: 1
+jobs:
+  llvm:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+  unit:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - run: cargo build --workspace
+      - run: bash ci-checks/o2/run.sh

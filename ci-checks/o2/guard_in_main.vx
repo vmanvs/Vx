@@ -1,0 +1,23 @@
+fn ones(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = ones(2, 3);
+  let b = ones(4, 2);
+  if a.extent(1) == b.extent(0) {
+    let c = &a @ &b;
+    println!("{}", c[0][0]);
+  } else {
+    println!("the sizes differ");
+  }
+  return 0;
+}
