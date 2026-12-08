@@ -2,6 +2,8 @@
 #include "mlir/CAPI/IR.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Remarks.h"
 #include "mlir/Transforms/InliningUtils.h"
 
@@ -28,6 +30,21 @@ struct VxInlinerInterface : public DialectInlinerInterface {
     return isa<CheckSameSizeOp>(op);
   }
 };
+
+// After inlining, both sizes are often the same number. Then the check does
+// nothing.
+LogicalResult CheckSameSizeOp::canonicalize(CheckSameSizeOp op,
+                                            PatternRewriter &rewriter) {
+  APInt first, second;
+  bool same =
+      op.getFirst() == op.getSecond() ||
+      (matchPattern(op.getFirst(), m_ConstantInt(&first)) &&
+       matchPattern(op.getSecond(), m_ConstantInt(&second)) && first == second);
+  if (!same)
+    return failure();
+  rewriter.eraseOp(op);
+  return success();
+}
 
 void VxDialect::initialize() {
   addInterfaces<VxInlinerInterface>();

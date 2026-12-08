@@ -3,6 +3,9 @@
 //
 // A function with a size check can still be inlined.
 // RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(vx-check-tensor-sizes,vx-inline)" 2>&1 | FileCheck %s --check-prefix=INLINE
+//
+// When inlining shows that the sizes are the same number, the check goes away.
+// RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(vx-check-tensor-sizes,vx-inline,canonicalize)" 2>&1 | FileCheck %s --check-prefix=KNOWN
 
 // CHECK-LABEL: func.func @product_into
 // CHECK: vx.check_same_size {{.*}}, "the inner sizes of a matrix product differ"
@@ -32,6 +35,12 @@
 // INLINE-NOT: call @product_into
 // INLINE: linalg.matmul
 
+// KNOWN-LABEL: func.func @caller
+// KNOWN: vx.check_same_size
+// KNOWN-LABEL: func.func @knows_the_sizes
+// KNOWN-NOT: vx.check_same_size
+// KNOWN: linalg.matmul
+
 module {
   func.func @product_into(%a: memref<?x?xf32>, %b: memref<?x?xf32>, %c: memref<?x?xf32>) {
     linalg.matmul ins(%a, %b : memref<?x?xf32>, memref<?x?xf32>) outs(%c : memref<?x?xf32>)
@@ -55,6 +64,14 @@ module {
 
   func.func @caller(%a: memref<?x?xf32>, %b: memref<?x?xf32>, %c: memref<?x?xf32>) {
     call @product_into(%a, %b, %c) : (memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>) -> ()
+    return
+  }
+
+  func.func @knows_the_sizes(%a: memref<2x3xf32>, %b: memref<3x4xf32>, %c: memref<2x4xf32>) {
+    %x = memref.cast %a : memref<2x3xf32> to memref<?x?xf32>
+    %y = memref.cast %b : memref<3x4xf32> to memref<?x?xf32>
+    %z = memref.cast %c : memref<2x4xf32> to memref<?x?xf32>
+    call @product_into(%x, %y, %z) : (memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>) -> ()
     return
   }
 

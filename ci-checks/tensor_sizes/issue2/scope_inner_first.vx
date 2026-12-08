@@ -1,0 +1,9 @@
+fn main() -> i32 {
+  let a = Tensor<f32, [2, 2]>::fill(1.0);
+  if a[0][0] > 0.0 {
+    let b = Tensor<f32, [2, 2]>::fill(1.0);
+    let c = &b + &a;
+    println!("{}", c[0][0]);
+  }
+  return 0;
+}
