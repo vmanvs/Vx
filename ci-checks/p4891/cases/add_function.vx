@@ -1,0 +1,23 @@
+fn make(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn add(a : &Tensor<f32, [?, ?]>, b : &Tensor<f32, [2, 2]>) -> Tensor<f32, [?, ?]> {
+  return a + b;
+}
+
+fn main() -> i32 {
+  let a = make(2, 2);
+  let b = Tensor<f32, [2, 2]>::fill(2.0);
+  let c = add(&a, &b);
+  println!("sum {}", c[1][1]);
+  return 0;
+}
