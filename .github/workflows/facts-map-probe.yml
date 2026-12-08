@@ -36,4 +36,4 @@ jobs:
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
-      - run: cargo build -p vx_rust_core 2>/dev/null; bash ci-checks/p4891/run.sh
+      - run: bash ci-checks/p4891/run.sh
