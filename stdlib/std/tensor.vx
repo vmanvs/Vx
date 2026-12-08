@@ -206,8 +206,7 @@ impl<T : Float> Tensor<T, [?, ?]> {
 
   /// Overwrite this tensor's elements with `src`'s.
   ///
-  /// Both must have the same shape; nothing here checks, and a mismatch reads or writes past
-  /// an end.
+  /// Both must have the same shape. A different shape stops the program.
   pub fn copy(self : &mut Tensor<T, [?, ?]>, src : &Tensor<T, [?, ?]>) -> void {
     if comptime
     Topology::Current == Topology::CPU_AVX512 {
