@@ -1,0 +1,9 @@
+import std::tensor;
+
+fn main() -> i32 {
+  let a : Tensor<f32, [?, ?]> = Tensor<f32, [2, 4]>::fill(1.0);
+  let larger : Tensor<f32, [?, ?]> = Tensor<f32, [8, 4]>::fill(1.0);
+  println!("{}", a.compare(&larger));
+  println!("{}", larger.compare(&a));
+  return 0;
+}
