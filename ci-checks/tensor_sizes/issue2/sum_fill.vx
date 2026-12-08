@@ -1,0 +1,7 @@
+fn main() -> i32 {
+  let a : Tensor<f32, [?, ?]> = Tensor<f32, [4, 64]>::fill(1.0);
+  let b : Tensor<f32, [?, ?]> = Tensor<f32, [4, 2]>::fill(1.0);
+  let c = &a + &b;
+  println!("{} {} {}", c[0][0], c[1][40], c[3][63]);
+  return 0;
+}
