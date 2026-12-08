@@ -1,0 +1,26 @@
+fn make(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = make(2, 64);
+  let d = make(2, 2);
+  let mut n : i64 = 64;
+  while n > 0 {
+    if n == 5 {
+      let e = &a @ &d;
+      println!("{}", e[0][0]);
+    }
+    n = n / 32;
+  }
+  println!("end");
+  return 0;
+}
