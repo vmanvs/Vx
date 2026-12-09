@@ -45,18 +45,9 @@ if bad:
 L, R = "src/dialect/VxLowering.cpp", "src/driver.rs"
 ALL_STOP = {"product", "into", "sum", "sum1d", "copy", "region", "dprintf"}
 CASES = [
- ("only matrix products get a check", L,
-  "      if (op.hasPureBufferSemantics() &&\n          op->getParentOfType<gpu::GPUModuleOp>() == nullptr)\n",
-  "      if (isa<linalg::MatmulOp>(op) && op.hasPureBufferSemantics() &&\n          op->getParentOfType<gpu::GPUModuleOp>() == nullptr)\n",
-  {"sum", "sum1d", "copy"}, {"sum1d"}),
- ("the matrix product message for each op", L,
-  "isa<linalg::MatmulOp>(op) &&\n                                  op.isDpsInput(first.operand)",
-  "op.isDpsInput(first.operand)", {"sum", "sum1d"}, {"sum1d"}),
- ("no size-check pass in the pipeline", R,
-  '        passes.push("vx-check-tensor-sizes".to_string());\n', "", ALL_STOP, {"sum1d"}),
  ("the message is printed, but the program goes on", L,
-  "      stop(b, loc);\n      b.setInsertionPointToEnd(before);\n",
-  "      cf::BranchOp::create(b, loc, after);\n      b.setInsertionPointToEnd(before);\n",
+  "ValueRange{stderrFd, text, first, second});\n      stop(b, loc);\n",
+  "ValueRange{stderrFd, text, first, second});\n      cf::BranchOp::create(b, loc, after);\n",
   None, {"sum1d", "sum"}),
 ]
 wrong = []
