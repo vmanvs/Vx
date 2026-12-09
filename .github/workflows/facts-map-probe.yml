@@ -1,4 +1,4 @@
-name: Throwaway - vx-format on the tests for #4876
+name: Throwaway - a copy between two devices of one topology
 on:
   push:
     branches: [ 'probe/consteval-timing' ]
@@ -16,27 +16,20 @@ jobs:
         uses: ./.github/actions/build-own-llvm
         with:
           restore: 'false'
-  unit:
+  probe:
     needs: llvm
     runs-on: ubuntu-26.04
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ needs.llvm.outputs.key }}
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
-      - run: cargo fmt --all -- --check
-      - run: cargo build --bin vx-format
-      - name: Check the format of the new tests
-        run: |
-          target/debug/vx-format --check tests/backend/pass/a_product_of_known_different_sizes_compiles_when_it_never_runs.vx tests/backend/fail/a_product_of_known_different_sizes_stops_the_program.vx
-          echo "vx-format exit $?"
+      - run: cargo build --bin vxc
+      - name: Copy between two devices
+        run: bash ci-checks/peer/probe.sh

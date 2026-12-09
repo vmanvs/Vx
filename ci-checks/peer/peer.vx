@@ -1,0 +1,21 @@
+// Probe: what does vxc say about a copy from device 0 to device 1 of one topology?
+// Control: the copy from the host to device 0 has a route and a cost.
+Memory CPU_DRAM {}
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 4 KiB, bandwidth: 100 GB/s, managed: explicit, scope: device
+}
+Topology Gpu {
+  count: 2,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 10 GB/s,
+  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn main() -> i32 {
+  let a = transfer(Tensor<f32, [256]>::fill(1.0), Topology::Gpu[0]);
+  let b = transfer(a, Topology::Gpu[1]);
+  let c = transfer(b, Memory::CPU_DRAM);
+  print(c[0]);
+  return 0;
+}
