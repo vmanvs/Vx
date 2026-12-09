@@ -1,4 +1,4 @@
-name: Throwaway - which CHECK-NOT lines can see the output of the program
+name: Throwaway - which pass gives a linalg op sizes that do not match at -O1
 on:
   push:
     branches: [ 'probe/consteval-timing' ]
@@ -36,5 +36,5 @@ jobs:
           key: ${{ needs.llvm.outputs.key }}
       - run: cargo fmt --all -- --check
       - run: cargo build --workspace
-      - name: Run each fail test, then FileCheck its output in three orders
-        run: python3 ci-checks/check_not/checknot.py
+      - name: Find the pass that gives the op fixed sizes that do not match
+        run: bash ci-checks/o1_sizes/probe.sh
