@@ -16089,7 +16089,12 @@ struct LowerHostAssertsPass
         asserts.push_back(op);
     });
     SmallVector<vx::CheckSameSizeOp> sizeChecks;
-    module.walk([&](vx::CheckSameSizeOp op) { sizeChecks.push_back(op); });
+    module.walk([&](vx::CheckSameSizeOp op) {
+      // This pass lowers a size check only on the host.
+      assert(!op->getParentOfType<gpu::GPUModuleOp>() &&
+             "a size check is in a gpu.module");
+      sizeChecks.push_back(op);
+    });
     if (asserts.empty() && sizeChecks.empty()) {
       markAllAnalysesPreserved();
       return;
