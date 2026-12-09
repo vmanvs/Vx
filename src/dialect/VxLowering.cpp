@@ -621,33 +621,33 @@ static StringRef libmSymbolBehind(StringRef callee, ModuleOp module) {
 // means the generated wrapper can be called whatever it likes.
 //
 // Bounded, so a recursive wrapper cannot spin here.
-static StringRef mathOpBehind(StringRef callee, ModuleOp module) {
+static Operation *mathOpBehind(StringRef callee, ModuleOp module) {
   StringRef name = callee;
   for (int depth = 0; depth < 4; ++depth) {
     auto fn = module.lookupSymbol<func::FuncOp>(name);
     if (!fn || fn.isExternal())
-      return StringRef();
+      return nullptr;
     Region &body = fn.getBody();
     if (!body.hasOneBlock())
-      return StringRef();
+      return nullptr;
     Block &blk = body.front();
     auto ops = blk.without_terminator();
     if (!llvm::hasSingleElement(ops))
-      return StringRef();
+      return nullptr;
     Operation *inner = &*ops.begin();
     auto ret = dyn_cast<func::ReturnOp>(blk.getTerminator());
     if (!ret || ret->getOperands() != inner->getResults())
-      return StringRef();
+      return nullptr;
     if (inner->getOperands() != ValueRange(blk.getArguments()))
-      return StringRef();
+      return nullptr;
     if (auto innerCall = dyn_cast<func::CallOp>(inner)) {
       name = innerCall.getCallee();
       continue;
     }
-    StringRef opName = inner->getName().getStringRef();
-    return opName.starts_with("math.") ? opName : StringRef();
+    return inner->getName().getStringRef().starts_with("math.") ? inner
+                                                                : nullptr;
   }
-  return StringRef();
+  return nullptr;
 }
 
 // Rewrite host libm calls in an outlined kernel to `math` ops.
@@ -658,8 +658,14 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
   for (func::CallOp call : calls) {
     StringRef libm = libmSymbolBehind(call.getCallee(), module);
     StringRef mathName = libm.empty() ? StringRef() : mathOpForLibm(libm);
-    if (mathName.empty())
-      mathName = mathOpBehind(call.getCallee(), module);
+    // The op behind a wrapper keeps its attributes, such as the `afn` flag of
+    // `fast_tanh`.
+    Operation *behind = nullptr;
+    if (mathName.empty()) {
+      behind = mathOpBehind(call.getCallee(), module);
+      if (behind)
+        mathName = behind->getName().getStringRef();
+    }
     if (mathName.empty())
       continue;
     OpBuilder::InsertionGuard guard(rewriter);
@@ -667,6 +673,8 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
     OperationState state(call.getLoc(), mathName);
     state.addOperands(call.getOperands());
     state.addTypes(call.getResultTypes());
+    if (behind)
+      state.addAttributes(behind->getAttrs());
     Operation *mathOp = rewriter.create(state);
     rewriter.replaceOp(call, mathOp->getResults());
   }
@@ -12039,6 +12047,31 @@ static OwningOpRef<ModuleOp> lowerGpuModuleToNvvm(gpu::GPUModuleOp gpuModule,
     }
   }
 
+  // `fast_tanh` is a `math.tanh` with the fast-math flag `afn`, which allows an
+  // approximate result. A `math.tanh` without `afn`, such as one a program
+  // writes in an `mlir!` block, stays exact. On `sm_75` and newer, an `f32`
+  // one with `afn` becomes the single instruction `tanh.approx.f32`, which
+  // NVPTX selects for `llvm.tanh` with `afn`. An older chip has no such
+  // instruction, so it keeps libdevice's `__nv_tanhf`. NVPTX cannot select
+  // `llvm.tanh` without `afn` or for a type other than `f32`.
+  if (chipNumber(attach.chip) >= 75) {
+    SmallVector<math::TanhOp> tanhs;
+    device->walk([&](math::TanhOp op) {
+      if (op.getOperand().getType().isF32() &&
+          arith::bitEnumContainsAll(op.getFastmath(),
+                                    arith::FastMathFlags::afn))
+        tanhs.push_back(op);
+    });
+    for (math::TanhOp op : tanhs) {
+      OpBuilder b(op);
+      Value approx = b.create<LLVM::TanhOp>(
+          op.getLoc(), op.getOperand(),
+          LLVM::FastmathFlagsAttr::get(context, LLVM::FastmathFlags::afn));
+      op.getResult().replaceAllUsesWith(approx);
+      op.erase();
+    }
+  }
+
   if (failed(pm.run(*device))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -15372,11 +15405,11 @@ struct CheckIntegerDivisionPass
   }
 };
 
-// A `linalg` op takes the size of each of its loops from one operand, and uses
-// it to index the others. So two tensors with different sizes made safe code
-// such as `a @ b` read or write past the end of one of them. The type checker
-// and the MLIR verifier compare the sizes that are numbers. This pass compares
-// the others, the `?` sizes, before the op, and a difference stops the program.
+// A `linalg.matmul` takes the size of each of its loops from one matrix, and
+// uses it to index the others. So `a @ b` and `matmul_into` with sizes that do
+// not match read or wrote past the end of a matrix. The type checker and the
+// MLIR verifier compare the sizes that are numbers. This pass compares the
+// others, the `?` sizes, before the op, and a difference stops the program.
 //
 // The pass runs after a placed region became a `vx.kernel`, so the kernel keeps
 // its "matmul" label. The device libraries refuse a product with sizes that
@@ -15391,7 +15424,7 @@ struct CheckTensorSizesPass
   }
 
   llvm::StringRef getDescription() const override {
-    return "Traps when the tensors of a linalg op have different sizes";
+    return "Traps when the sizes of a matrix product do not match";
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -15432,11 +15465,10 @@ struct CheckTensorSizesPass
         b.createOrFold<memref::DimOp>(loc, second.operand->get(), second.dim);
     if (sameValue(x, y))
       return;
-    const char *message = isa<linalg::MatmulOp>(op) &&
-                                  op.isDpsInput(first.operand) &&
-                                  op.isDpsInput(second.operand)
-                              ? "the inner sizes of a matrix product differ"
-                              : "the sizes of two tensors differ";
+    const char *message =
+        op.isDpsInput(first.operand) && op.isDpsInput(second.operand)
+            ? "the inner sizes of a matrix product differ"
+            : "the sizes of two tensors differ";
     if (op->getParentOfType<vx::KernelOp>()) {
       Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, x, y);
       b.create<cf::AssertOp>(loc, ok, message);
@@ -15448,7 +15480,7 @@ struct CheckTensorSizesPass
   void runOnOperation() override {
     SmallVector<linalg::LinalgOp> ops;
     getOperation().walk([&](linalg::LinalgOp op) {
-      if (op.hasPureBufferSemantics() &&
+      if (isa<linalg::MatmulOp>(op) && op.hasPureBufferSemantics() &&
           op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
         ops.push_back(op);
     });
@@ -16274,12 +16306,7 @@ struct LowerHostAssertsPass
         asserts.push_back(op);
     });
     SmallVector<vx::CheckSameSizeOp> sizeChecks;
-    module.walk([&](vx::CheckSameSizeOp op) {
-      // This pass lowers a size check only on the host.
-      assert(!op->getParentOfType<gpu::GPUModuleOp>() &&
-             "a size check is in a gpu.module");
-      sizeChecks.push_back(op);
-    });
+    module.walk([&](vx::CheckSameSizeOp op) { sizeChecks.push_back(op); });
     if (asserts.empty() && sizeChecks.empty()) {
       markAllAnalysesPreserved();
       return;
