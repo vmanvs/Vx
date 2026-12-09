@@ -1,6 +1,7 @@
-name: Throwaway - type_check time on main after 4831
+name: Throwaway - type_check time, main against the narrowed copies
 
-# Builds release vxc and times its type_check phase on the programs of
+# Builds release vxc twice: this commit (the narrowed copies) and main, which
+# is the parent commit. Then times type_check on the programs of
 # ci-checks/consteval_timing/run.py. No tests, no GPU.
 on:
   push:
@@ -26,6 +27,8 @@ jobs:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -33,9 +36,20 @@ jobs:
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
-      - run: cargo build --release --bin vxc 2>&1 | tail -n 20
+      - name: Build vxc with the narrowed copies
+        run: |
+          set -o pipefail
+          cargo build --release --bin vxc 2>&1 | tail -n 20
+          mkdir -p bin && cp target/release/vxc bin/vxc-narrow
+      - name: Build vxc of main
+        run: |
+          set -o pipefail
+          git checkout HEAD~1 -- src/hir/check/access.rs src/hir/check/calls.rs src/hir/check/control.rs
+          git diff --stat HEAD~1 -- src
+          cargo build --release --bin vxc 2>&1 | tail -n 20
+          cp target/release/vxc bin/vxc-main
       - name: Time type_check
-        run: python3 ci-checks/consteval_timing/run.py out main=./target/release/vxc
+        run: python3 ci-checks/consteval_timing/run.py out main=bin/vxc-main narrow=bin/vxc-narrow
       - uses: actions/upload-artifact@v7
         if: always()
         with:

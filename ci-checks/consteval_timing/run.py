@@ -4,9 +4,11 @@ Three shapes of program, each at several sizes N:
   both          N variables and N assignments (the program of the issue)
   many_vars     N variables and 1 assignment
   many_assigns  1 variable and N assignments
+  calls         N variables and N assignments t = add(t, v_i), a call on the right
 
-If each assignment copies every variable, only "both" grows as N * N.
-The other two shapes are the control: they must grow about linearly.
+If each assignment copies every variable, "both" grows as N * N.
+"calls" is "both" with a call on the right side of each assignment.
+many_vars and many_assigns are the control: they must grow about linearly.
 
 Usage: python3 run.py <out dir> <label>=<path to vxc> [<label>=<path to vxc> ...]
 
@@ -26,20 +28,26 @@ import subprocess
 import sys
 from pathlib import Path
 
-SIZES = [500, 1000, 2000, 4000, 8000]
-SHAPES = ["both", "many_vars", "many_assigns"]
+SIZES = [500, 1000, 2000, 4000, 8000, 16000]
+SHAPES = ["both", "many_vars", "many_assigns", "calls"]
 ROUNDS = 5
 
 
 def program(shape, n):
     n_vars = 1 if shape == "many_assigns" else n
     n_assigns = 1 if shape == "many_vars" else n
-    lines = ["fn main() -> i32 {"]
+    lines = []
+    if shape == "calls":
+        lines += ["fn add(a : i64, b : i64) -> i64 {", "  return a + b;", "}", ""]
+    lines.append("fn main() -> i32 {")
     for i in range(n_vars):
         lines.append(f"  let v{i} : i64 = {i};")
     lines.append("  let mut t : i64 = 0;")
     for i in range(n_assigns):
-        lines.append(f"  t = t + v{i % n_vars};")
+        if shape == "calls":
+            lines.append(f"  t = add(t, v{i % n_vars});")
+        else:
+            lines.append(f"  t = t + v{i % n_vars};")
     lines.append("  print(t);")
     lines.append("  return 0;")
     lines.append("}")

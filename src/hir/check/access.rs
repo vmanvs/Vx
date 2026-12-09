@@ -1483,8 +1483,7 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let env = self.consteval_snapshot();
-        if matches!(self.eval_expr(idx, &env), Some(Value::Int(_))) {
+        if matches!(self.eval_with_known_values(idx), Some(Value::Int(_))) {
             return;
         }
         let mut names = Vec::new();
@@ -1937,7 +1936,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 if !self.speculating && !type_reported {
-                    let tmp_env = self.consteval_snapshot();
+                    let tmp_env = self.consteval_values_for_all(&[&**obj, &**idx]);
                     if let (Some(Value::Array(items)), Some(index_val)) =
                         (self.eval_expr(obj, &tmp_env), self.eval_expr(idx, &tmp_env))
                     {
