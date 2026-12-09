@@ -1,0 +1,57 @@
+name: Throwaway - type_check time, main 92adf25c against 4943
+
+# Builds release vxc twice: this commit (the narrowed copies) and main, which
+# is the parent commit. Then times type_check on the programs of
+# ci-checks/consteval_timing/run.py. No tests, no GPU.
+on:
+  push:
+    branches: [ 'probe/consteval-timing' ]
+env:
+  VX_VERSION_WITH_COMMIT: 1
+jobs:
+  llvm:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+  timing:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Build vxc with the narrowed copies
+        run: |
+          set -o pipefail
+          cargo build --release --bin vxc 2>&1 | tail -n 20
+          mkdir -p bin && cp target/release/vxc bin/vxc-narrow
+      - name: Build vxc of main
+        run: |
+          set -o pipefail
+          # Current main, 92adf25c, without the change of #4943.
+          git fetch --depth=1 https://github.com/vx-lang/Vx.git 92adf25c94fe728f46ff6b12ea0027d140d179e8
+          git checkout 92adf25c94fe728f46ff6b12ea0027d140d179e8 -- src/hir/check/access.rs src/hir/check/calls.rs src/hir/check/control.rs
+          git diff --stat 92adf25c94fe728f46ff6b12ea0027d140d179e8 -- src
+          cargo build --release --bin vxc 2>&1 | tail -n 20
+          cp target/release/vxc bin/vxc-main
+      - name: Time type_check
+        run: python3 ci-checks/consteval_timing/run.py out main=bin/vxc-main narrow=bin/vxc-narrow
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: consteval-timing
+          path: out/
