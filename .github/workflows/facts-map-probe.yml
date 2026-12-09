@@ -1,4 +1,7 @@
-name: Throwaway - a copy between two devices of one topology
+name: Throwaway - type_check time on main after 4831
+
+# Builds release vxc and times its type_check phase on the programs of
+# ci-checks/consteval_timing/run.py. No tests, no GPU.
 on:
   push:
     branches: [ 'probe/consteval-timing' ]
@@ -16,7 +19,7 @@ jobs:
         uses: ./.github/actions/build-own-llvm
         with:
           restore: 'false'
-  probe:
+  timing:
     needs: llvm
     runs-on: ubuntu-26.04
     env:
@@ -30,6 +33,11 @@ jobs:
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
-      - run: cargo build --bin vxc
-      - name: Copy between two devices
-        run: bash ci-checks/peer/probe.sh
+      - run: cargo build --release --bin vxc 2>&1 | tail -n 20
+      - name: Time type_check
+        run: python3 ci-checks/consteval_timing/run.py out main=./target/release/vxc
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: consteval-timing
+          path: out/
