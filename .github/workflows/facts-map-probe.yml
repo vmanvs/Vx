@@ -1,4 +1,4 @@
-name: Throwaway - break the size checks one at a time
+name: Throwaway - which CHECK-NOT lines can see the output of the program
 on:
   push:
     branches: [ 'probe/consteval-timing' ]
@@ -36,12 +36,5 @@ jobs:
           key: ${{ needs.llvm.outputs.key }}
       - run: cargo fmt --all -- --check
       - run: cargo build --workspace
-      - name: Format of the new tests
-        if: ${{ !cancelled() }}
-        run: |
-          for f in $(git diff --name-only HEAD^1 HEAD -- '*.vx'; true); do
-            ./target/debug/vx-format --check $f || { cp $f /tmp/f.vx; ./target/debug/vx-format /tmp/f.vx > /tmp/out.vx; bad=1; }
-          done; exit ${bad:-0}
-      - name: Run the new tests, then break the fix
-        if: ${{ !cancelled() }}
-        run: python3 ci-checks/tensor_sizes/check.py
+      - name: Run each fail test, then FileCheck its output in three orders
+        run: python3 ci-checks/check_not/checknot.py
