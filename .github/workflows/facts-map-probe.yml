@@ -27,9 +27,7 @@ jobs:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-      - uses: dtolnay/rust-toolchain@stable
+              - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ needs.llvm.outputs.key }}
@@ -44,8 +42,10 @@ jobs:
       - name: Build vxc of main
         run: |
           set -o pipefail
-          git checkout HEAD~1 -- src/hir/check/access.rs src/hir/check/calls.rs src/hir/check/control.rs
-          git diff --stat HEAD~1 -- src
+          # bffab33c has the sources of main bfe526f6.
+          git fetch --depth=1 origin bffab33cbb0fb18448fe7f074300dd9bdf67ffeb
+          git checkout bffab33cbb0fb18448fe7f074300dd9bdf67ffeb -- src/hir/check/access.rs src/hir/check/calls.rs src/hir/check/control.rs
+          git diff --stat bffab33cbb0fb18448fe7f074300dd9bdf67ffeb -- src
           cargo build --release --bin vxc 2>&1 | tail -n 20
           cp target/release/vxc bin/vxc-main
       - name: Time type_check

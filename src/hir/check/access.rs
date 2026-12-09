@@ -1483,7 +1483,9 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        if matches!(self.eval_with_known_values(idx), Some(Value::Int(_))) {
+        // Each name read below is a name in `idx`.
+        let env = self.consteval_values_for(idx);
+        if matches!(self.eval_expr(idx, &env), Some(Value::Int(_))) {
             return;
         }
         let mut names = Vec::new();
