@@ -11,8 +11,8 @@
 //
 // RUN: not env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
 // RUN: not vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
-// CHECK: the sizes of two tensors differ: 64 and 2
 // CHECK-NOT: sum of
+// CHECK: the sizes of two tensors differ: 64 and 2
 
 fn make(n : i64) -> Tensor<f32, [?]> {
   let mut t : Tensor<f32, [?]> = unsafe { Tensor<f32, [?]>::uninit([n]) };
