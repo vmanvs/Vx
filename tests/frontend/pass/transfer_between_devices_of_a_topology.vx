@@ -66,7 +66,7 @@ fn move_to_runtime_device(i: i32) -> f32 {
   let a = transfer(Tensor<f32, [256]>::fill(3.0), Topology::Gpu[0]);
   let b = transfer(a, Topology::Gpu[i]);
   let c = transfer(b, Memory::CPU_DRAM);
-  return c[0];
+  return c[0] + (i as f32);
 }
 
 fn move_from_unnamed_device() -> f32 {
