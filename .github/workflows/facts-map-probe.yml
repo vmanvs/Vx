@@ -1,8 +1,8 @@
-name: Throwaway - type_check time, main 92adf25c against 4943
+name: Throwaway - tensor index check of 4943, with and without the bound of a fact
 
-# Builds release vxc twice: this commit (the narrowed copies) and main, which
-# is the parent commit. Then times type_check on the programs of
-# ci-checks/consteval_timing/run.py. No tests, no GPU.
+# Builds release vxc twice: this commit, and this commit with the bound of a
+# fact `j < k` left out of the copied values. Runs tensor_index_out_of_range.vx
+# on each, whole and with one new case at a time. No other tests.
 on:
   push:
     branches: [ 'probe/consteval-timing' ]
@@ -20,7 +20,7 @@ jobs:
         uses: ./.github/actions/build-own-llvm
         with:
           restore: 'false'
-  timing:
+  index:
     needs: llvm
     runs-on: ubuntu-26.04
     env:
@@ -34,24 +34,56 @@ jobs:
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
-      - name: Build vxc with the narrowed copies
+      - name: Build vxc with the fix
         run: |
           set -o pipefail
           cargo build --release --bin vxc 2>&1 | tail -n 20
-          mkdir -p bin && cp target/release/vxc bin/vxc-narrow
-      - name: Build vxc of main
+          mkdir -p bin && cp target/release/vxc bin/vxc-fix
+      - name: Build vxc without the bound of a fact
         run: |
           set -o pipefail
-          # Current main, 92adf25c, without the change of #4943.
-          git fetch --depth=1 https://github.com/vx-lang/Vx.git 92adf25c94fe728f46ff6b12ea0027d140d179e8
-          git checkout 92adf25c94fe728f46ff6b12ea0027d140d179e8 -- src/hir/check/access.rs src/hir/check/calls.rs src/hir/check/control.rs
-          git diff --stat 92adf25c94fe728f46ff6b12ea0027d140d179e8 -- src
+          python3 - <<'EOF'
+          p = 'src/hir/check/access.rs'
+          s = open(p).read()
+          old = 'read.push(&r.rhs);'
+          assert s.count(old) == 1
+          open(p, 'w').write(s.replace(old, 'let _ = &r.rhs;'))
+          EOF
+          git diff -- src
           cargo build --release --bin vxc 2>&1 | tail -n 20
-          cp target/release/vxc bin/vxc-main
-      - name: Time type_check
-        run: python3 ci-checks/consteval_timing/run.py out main=bin/vxc-main narrow=bin/vxc-narrow
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: consteval-timing
-          path: out/
+          cp target/release/vxc bin/vxc-sabotaged
+      - name: Make one test file for each new case
+        run: |
+          python3 - <<'EOF'
+          import re
+          t = 'tests/frontend/fail/tensor_index_out_of_range.vx'
+          s = open(t).read()
+          # The case where k is 5 and the error is correct.
+          too_large = re.compile(r'  let k = 5;\n  for j in 0\.\.9 \{\n.*?\n  \}\n', re.S)
+          # The case where k is 3 and there is no error.
+          in_range = re.compile(r'  let k = 3;\n  for j in 0\.\.9 \{\n.*?\n  \}\n', re.S)
+          assert len(too_large.findall(s)) == 1 and len(in_range.findall(s)) == 1
+          import os
+          # Each copy keeps the file name, because the CHECK lines match it.
+          for case, text in [('whole', s), ('only_too_large', in_range.sub('', s)),
+                             ('only_in_range', too_large.sub('', s))]:
+              os.makedirs(f'cases/{case}', exist_ok=True)
+              open(f'cases/{case}/tensor_index_out_of_range.vx', 'w').write(text)
+          EOF
+      - name: Run each file with each vxc
+        run: |
+          status=0
+          for vxc in fix sabotaged; do
+            for f in whole only_too_large only_in_range; do
+              echo "===== vxc-$vxc on $f"
+              bin/vxc-$vxc cases/$f/tensor_index_out_of_range.vx > out.txt 2>&1 && echo "vxc exited with 0"
+              grep -o 'E8003.*' out.txt || true
+              if FileCheck cases/$f/tensor_index_out_of_range.vx < out.txt > fc.txt 2>&1; then
+                echo "FileCheck: passed"
+              else
+                echo "FileCheck: failed"; head -n 8 fc.txt
+                [ "$vxc" = fix ] && status=1
+              fi
+            done
+          done
+          exit $status
