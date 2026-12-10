@@ -1820,6 +1820,13 @@ impl TransferCostGraph {
             .or_else(|| self.search(source, target, false))
     }
 
+    /// Whether the graph declares a direct edge from `space` to itself.
+    pub fn has_self_edge(&self, space: &MemorySpace) -> bool {
+        self.transfer_edges
+            .get(space)
+            .is_some_and(|edges| edges.iter().any(|(next, _)| next == space))
+    }
+
     /// The cheapest route from `space` back to `space` through at least one other memory space.
     ///
     /// A transfer between two devices of a topology with `count:` leaves one copy of `space` and

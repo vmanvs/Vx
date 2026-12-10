@@ -24,7 +24,8 @@ Topology Gpu {
 
 fn main() -> i32 {
   let a = transfer(Tensor<f32, [256]>::fill(1.0), Topology::Gpu[0]);
-  // CHECK: Error[E6002] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Cannot transfer from GPU_HBM of Gpu[0] to GPU_HBM of Gpu[1]: no hardware path exists
+  // CHECK: Error[E6002] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: Cannot transfer from GPU_HBM of Gpu[0] to GPU_HBM of Gpu[1]: no hardware path exists
+  // CHECK: note: a self-edge on 'GPU_HBM' does not declare a peer link between devices yet
   let _b = transfer(a, Topology::Gpu[1]);
   return 0;
 }
