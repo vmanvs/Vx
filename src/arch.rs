@@ -1820,6 +1820,129 @@ impl TransferCostGraph {
             .or_else(|| self.search(source, target, false))
     }
 
+    /// The cheapest route from `space` back to `space` through at least one other memory space.
+    ///
+    /// A transfer between two devices of a topology with `count:` leaves one copy of `space` and
+    /// enters another. Until peer links have their own declaration, it stages through another
+    /// space such as host memory, and skips any `space -> space` self-edge.
+    pub fn transfer_path_via_other_space(
+        &self,
+        space: &MemorySpace,
+    ) -> Option<(u32, Vec<MemorySpace>)> {
+        self.search_via_other_space(space, true)
+            .or_else(|| self.search_via_other_space(space, false))
+    }
+
+    fn search_via_other_space(
+        &self,
+        space: &MemorySpace,
+        priced_only: bool,
+    ) -> Option<(u32, Vec<MemorySpace>)> {
+        use std::collections::BinaryHeap;
+
+        #[derive(Eq, PartialEq, PartialOrd, Ord, Clone, Copy, Default)]
+        struct Key {
+            cost: u64,
+            weight: u32,
+        }
+
+        #[derive(Eq, PartialEq)]
+        struct State {
+            key: Key,
+            mem: MemorySpace,
+        }
+
+        impl Ord for State {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.key.cmp(&self.key)
+            }
+        }
+
+        impl PartialOrd for State {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap = BinaryHeap::new();
+        let mut dists: HashMap<MemorySpace, Key> = HashMap::new();
+        let mut predecessors: HashMap<MemorySpace, MemorySpace> = HashMap::new();
+
+        if let Some(neighbors) = self.transfer_edges.get(space) {
+            for (next, edge_weight) in neighbors {
+                if next == space {
+                    continue;
+                }
+                let priced = self.route_cost.get(&(space.clone(), next.clone())).copied();
+                if priced_only && priced.is_none() {
+                    continue;
+                }
+                let next_key = Key {
+                    cost: if priced_only { priced.unwrap_or(0) } else { 0 },
+                    weight: *edge_weight,
+                };
+                if dists.get(next).is_none_or(|&c| next_key < c) {
+                    dists.insert(next.clone(), next_key);
+                    predecessors.insert(next.clone(), space.clone());
+                    heap.push(State {
+                        key: next_key,
+                        mem: next.clone(),
+                    });
+                }
+            }
+        }
+
+        while let Some(State { key, mem }) = heap.pop() {
+            if mem == *space {
+                let mut path = vec![space.clone()];
+                let mut curr = predecessors.get(space).unwrap().clone();
+                while curr != *space {
+                    path.push(curr.clone());
+                    curr = predecessors.get(&curr).unwrap().clone();
+                }
+                path.push(space.clone());
+                path.reverse();
+                return Some((key.weight, path));
+            }
+
+            if let Some(current_dist) = dists.get(&mem) {
+                if key > *current_dist {
+                    continue;
+                }
+            }
+
+            if let Some(neighbors) = self.transfer_edges.get(&mem) {
+                for (next, edge_weight) in neighbors {
+                    if next == &mem {
+                        continue;
+                    }
+                    let priced = self.route_cost.get(&(mem.clone(), next.clone())).copied();
+                    if priced_only && priced.is_none() {
+                        continue;
+                    }
+                    let next_key = Key {
+                        cost: key.cost.saturating_add(if priced_only {
+                            priced.unwrap_or(0)
+                        } else {
+                            0
+                        }),
+                        weight: key.weight.saturating_add(*edge_weight),
+                    };
+                    if dists.get(next).is_none_or(|&c| next_key < c) {
+                        dists.insert(next.clone(), next_key);
+                        predecessors.insert(next.clone(), mem.clone());
+                        heap.push(State {
+                            key: next_key,
+                            mem: next.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     /// One Dijkstra pass. `priced_only` restricts the search to edges that declare a per-byte cost
     /// and minimises that cost; otherwise every edge is admissible and the declared weights are
     /// minimised.
@@ -2881,6 +3004,49 @@ mod tests {
         g.add_transfer_edge(cs("A"), cs("B"), 1);
         g.add_transfer_edge(cs("Island"), cs("B"), 1);
         assert!(g.transfer_path(&cs("A"), &cs("Island")).is_none());
+    }
+
+    #[test]
+    fn via_other_space_stages_through_host_and_skips_self_edge() {
+        let mut g = TransferCostGraph::default();
+        g.add_transfer_edge(cs("GPU"), cs("HOST"), 10);
+        g.add_transfer_edge(cs("HOST"), cs("GPU"), 10);
+        g.add_transfer_edge(cs("GPU"), cs("GPU"), 1);
+        let (cost, path) = g.transfer_path_via_other_space(&cs("GPU")).unwrap();
+        assert_eq!(cost, 20);
+        assert_eq!(path, vec![cs("GPU"), cs("HOST"), cs("GPU")]);
+    }
+
+    #[test]
+    fn via_other_space_picks_faster_intermediate_relay() {
+        let mut g = TransferCostGraph::default();
+        g.add_transfer_edge(cs("GPU"), cs("SLOW"), 1);
+        g.add_transfer_edge(cs("SLOW"), cs("GPU"), 1);
+        g.add_transfer_edge(cs("GPU"), cs("FAST"), 5);
+        g.add_transfer_edge(cs("FAST"), cs("GPU"), 5);
+        let slow = syntax::Bandwidth {
+            bytes_per_unit: 10_000_000_000,
+            per: syntax::RatePer::Second,
+        };
+        let fast = syntax::Bandwidth {
+            bytes_per_unit: 400_000_000_000,
+            per: syntax::RatePer::Second,
+        };
+        g.set_edge_rate(cs("GPU"), cs("SLOW"), slow);
+        g.set_edge_rate(cs("SLOW"), cs("GPU"), slow);
+        g.set_edge_rate(cs("GPU"), cs("FAST"), fast);
+        g.set_edge_rate(cs("FAST"), cs("GPU"), fast);
+        let (cost, path) = g.transfer_path_via_other_space(&cs("GPU")).unwrap();
+        assert_eq!(cost, 10);
+        assert_eq!(path, vec![cs("GPU"), cs("FAST"), cs("GPU")]);
+    }
+
+    #[test]
+    fn via_other_space_is_none_without_return_path() {
+        let mut g = TransferCostGraph::default();
+        g.add_transfer_edge(cs("HOST"), cs("GPU"), 10);
+        g.add_transfer_edge(cs("GPU"), cs("GPU"), 1);
+        assert!(g.transfer_path_via_other_space(&cs("GPU")).is_none());
     }
 
     #[test]

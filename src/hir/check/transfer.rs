@@ -29,6 +29,9 @@ pub(crate) struct ResolvedEdge {
     pub inner_ty: Type,
     pub source_mem: MemorySpace,
     pub target_mem: MemorySpace,
+    /// The device holding the source or target value, when it belongs to a topology with `count:`.
+    pub source_device: Option<String>,
+    pub target_device: Option<String>,
     /// Every space the value passes through, source first. More than two means the transfer is
     /// staged, and gets rewritten into a chain of single hops.
     pub path: Vec<MemorySpace>,
@@ -1685,6 +1688,27 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The device that holds the operand of a transfer, when it is one device of a topology with
+    /// more than one device.
+    fn source_device_of(&self, expr: &Expr, inner_ty: &Type) -> Option<String> {
+        if let Expr::Transfer(inner_t) = expr {
+            inner_t.device.as_ref().and_then(|d| self.device_copy(d))
+        } else if let Some(p) = inner_ty.placement() {
+            self.device_copy(&p.topology)
+        } else if let Type::Pinned(_, top) = inner_ty {
+            self.device_copy(top)
+        } else {
+            None
+        }
+    }
+
+    fn format_memory_place(space: &MemorySpace, device: Option<&str>) -> String {
+        match device {
+            Some(device) => format!("{} of {device}", space.name()),
+            None => space.name(),
+        }
+    }
+
     /// Resolve where this transfer starts, where it ends, and how the hardware gets from one to
     /// the other. Reports the edge's own diagnostics on the way: capacity, and a host memory
     /// nothing declared. `None` when no route exists at all.
@@ -1755,8 +1779,12 @@ impl<'a> TypeChecker<'a> {
                 _ => MemorySpace::CPUDRAM,
             }
         };
+        let source_device = self.source_device_of(&t.expr, &inner_ty);
         let target_mem = t.space.clone();
-        t.shared = shared_borrow
+        let target_device = t.device.as_ref().and_then(|d| self.device_copy(d));
+        let cross_device = source_mem == target_mem && source_device != target_device;
+        t.shared = !cross_device
+            && shared_borrow
             && self
                 .transfer_cost_graph
                 .is_shared_edge(&source_mem, &target_mem);
@@ -1776,7 +1804,7 @@ impl<'a> TypeChecker<'a> {
             let placement_span = Self::buffer_span(&t.expr).unwrap_or(t.span);
             let copy = MemoryCopy {
                 space: target_mem.clone(),
-                device: t.device.as_ref().and_then(|d| self.device_copy(d)),
+                device: target_device.clone(),
             };
             self.check_capacity(e, d, &copy, "transferred tensor", &placement_span);
             self.check_placed_element_type(
@@ -1805,12 +1833,17 @@ impl<'a> TypeChecker<'a> {
         let moved_bytes: Option<u64> = Self::tensor_of(&inner_ty)
             .and_then(|(e, d)| crate::hir::memory::static_tensor_bytes(e, d));
 
-        // Which cost source applied. They are mutually exclusive by construction (E6013), so this
-        // names the one that fired rather than a precedence winner.
-        let link_bw = self.transfer_cost_graph.link_rate(&source_mem, &target_mem);
-        let shared = self
-            .transfer_cost_graph
-            .is_shared_edge(&source_mem, &target_mem);
+        // Same-space transfers do not read a self-edge link rate: a same-device copy is local,
+        // and a cross-device transfer stages through another space until peer links exist.
+        let link_bw = if source_mem == target_mem {
+            None
+        } else {
+            self.transfer_cost_graph.link_rate(&source_mem, &target_mem)
+        };
+        let shared = source_mem != target_mem
+            && self
+                .transfer_cost_graph
+                .is_shared_edge(&source_mem, &target_mem);
         let derived: Option<crate::hir::memory::DerivedCost> = moved_bytes.and_then(|bytes| {
             if shared {
                 return Some(crate::hir::memory::DerivedCost {
@@ -1840,16 +1873,20 @@ impl<'a> TypeChecker<'a> {
             }
         });
 
-        let mut path_result = self
-            .transfer_cost_graph
-            .transfer_path(&source_mem, &target_mem);
+        let mut path_result = if cross_device {
+            self.transfer_cost_graph
+                .transfer_path_via_other_space(&source_mem)
+        } else {
+            self.transfer_cost_graph
+                .transfer_path(&source_mem, &target_mem)
+        };
 
         // Sub-spaces have no transfer edges of their own (SMEM/TMEM); a transfer into or
         // between them is reachable via their enclosing device spaces. If there is no direct
         // path, resolve each endpoint to itself-or-a-`within:`-ancestor and take the first
         // reachable pairing -- a sibling->sibling move meets at their common parent. See
         // subspace_scheduling.md §2.3.
-        if path_result.is_none() {
+        if path_result.is_none() && !cross_device {
             let hierarchy =
                 crate::hir::memory::MemoryHierarchy::build(self.env.memories.values().copied());
             let sources: Vec<MemorySpace> = std::iter::once(source_mem.clone())
@@ -1879,8 +1916,8 @@ impl<'a> TypeChecker<'a> {
                     crate::diagnostic::DiagnosticCode::E6002,
                     format!(
                         "Cannot transfer from {} to {}: no hardware path exists",
-                        source_mem.name(),
-                        target_mem.name()
+                        Self::format_memory_place(&source_mem, source_device.as_deref()),
+                        Self::format_memory_place(&target_mem, target_device.as_deref())
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
                 );
@@ -1936,6 +1973,8 @@ impl<'a> TypeChecker<'a> {
             inner_ty,
             source_mem,
             target_mem,
+            source_device,
+            target_device,
             path,
             graph_cost,
             moved_bytes,
@@ -2367,6 +2406,8 @@ impl<'a> TypeChecker<'a> {
             .staging_routes
             .push(crate::report::StagingRoute {
                 path: edge.path.clone(),
+                source_device: edge.source_device.clone(),
+                target_device: edge.target_device.clone(),
                 traffic,
                 traffic_absent_reason,
                 edge_costs: vec![declared_cost],
@@ -2504,12 +2545,15 @@ impl<'a> TypeChecker<'a> {
             return Type::Unknown;
         };
 
-        if edge.source_mem == edge.target_mem && !self.speculating {
+        if edge.source_mem == edge.target_mem
+            && edge.source_device == edge.target_device
+            && !self.speculating
+        {
             self.errors.warn(
                 crate::diagnostic::DiagnosticCode::W1022,
                 format!(
                     "the value is already in {}; this transfer only makes a copy",
-                    edge.target_mem.name()
+                    Self::format_memory_place(&edge.target_mem, edge.target_device.as_deref())
                 ),
                 Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
             );
