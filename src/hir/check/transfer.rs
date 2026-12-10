@@ -20,7 +20,7 @@
 use super::super::*;
 use crate::hir::check::tasks::{TaskLevel, TaskRun};
 use crate::hir::check_state::MemoryCopy;
-use crate::hir::decl_check::placement::DeviceEnd;
+use crate::hir::decl_check::DeviceEnd;
 use crate::syntax::types::transfer_token_inner as token_inner;
 
 /// What resolving a transfer's edge produced: where the value is, where it is going, the route
