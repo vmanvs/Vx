@@ -1728,6 +1728,51 @@ impl<'a> TypeChecker<'a> {
             }
     }
 
+    fn is_integer_index_type(ty: &Type) -> bool {
+        match ty {
+            Type::Scalar(e) => e.int_bits().is_some() && *e != ElementType::Bool,
+            Type::Verified(inner) => Self::is_integer_index_type(inner),
+            _ => false,
+        }
+    }
+
+    /// Type-check the device index expression of a transfer target (`Topology::Gpu[i]`).
+    /// Returns `false` when the index is undefined or not an integer.
+    fn check_transfer_device_index(&mut self, device: &mut Topology, span: &Span) -> bool {
+        let label = device.display_name();
+        let mut ok = true;
+        let mut check_one = |checker: &mut Self, expr: &mut Expr| {
+            let ty = checker.check_expr_type_flag(expr, false);
+            if ty == Type::Unknown {
+                ok = false;
+            } else if !Self::is_integer_index_type(&ty) {
+                let message = format!(
+                    "`transfer(.., {label})` has a non-integer device index of type `{ty}`"
+                );
+                checker.report_once(crate::diagnostic::DiagnosticCode::E6025, message, span);
+                ok = false;
+            }
+        };
+        match device {
+            Topology::NPU(expr)
+            | Topology::AccCore(expr)
+            | Topology::GPU(expr)
+            | Topology::Custom(_, Some(expr)) => check_one(self, expr),
+            Topology::Slice(_, start, end) => {
+                check_one(self, start);
+                check_one(self, end);
+            }
+            Topology::CPU
+            | Topology::AMX
+            | Topology::ANE
+            | Topology::CpuAvx512
+            | Topology::CpuNeon
+            | Topology::Custom(_, None)
+            | Topology::Current => {}
+        }
+        ok
+    }
+
     /// Resolve where this transfer starts, where it ends, and how the hardware gets from one to
     /// the other. Reports the edge's own diagnostics on the way: capacity, and a host memory
     /// nothing declared. `None` when no route exists at all.
@@ -1742,7 +1787,11 @@ impl<'a> TypeChecker<'a> {
                 let message = format!("`transfer(.., {device})` names no device: {why}");
                 self.report_once(crate::diagnostic::DiagnosticCode::E6025, message, &t.span);
             }
+            let index_ok = self.check_transfer_device_index(device, &t.span);
             t.space = self.transfer_cost_graph.default_memory_for(device);
+            if !index_ok {
+                return None;
+            }
         } else if let Some(why) = self.memory_of_several_devices(&t.space) {
             let message = format!(
                 "`transfer(.., Memory::{})` names no location: {why}",
