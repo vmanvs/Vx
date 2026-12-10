@@ -1779,6 +1779,7 @@ impl<'a> TypeChecker<'a> {
     fn resolve_transfer_edge(&mut self, t: &mut TransferExpr) -> Option<ResolvedEdge> {
         // `transfer(x, Topology::X[i])` moves the value into the memory of that device. A memory
         // that several devices have does not say which device gets the value.
+        let mut index_ok = true;
         if let Some(device) = &mut t.device {
             if *device == Topology::Current {
                 *device = self.active_topology.clone();
@@ -1787,11 +1788,8 @@ impl<'a> TypeChecker<'a> {
                 let message = format!("`transfer(.., {device})` names no device: {why}");
                 self.report_once(crate::diagnostic::DiagnosticCode::E6025, message, &t.span);
             }
-            let index_ok = self.check_transfer_device_index(device, &t.span);
+            index_ok = self.check_transfer_device_index(device, &t.span);
             t.space = self.transfer_cost_graph.default_memory_for(device);
-            if !index_ok {
-                return None;
-            }
         } else if let Some(why) = self.memory_of_several_devices(&t.space) {
             let message = format!(
                 "`transfer(.., Memory::{})` names no location: {why}",
@@ -1808,6 +1806,9 @@ impl<'a> TypeChecker<'a> {
         let inner_ty = self.check_expr_type_flag(&mut t.expr, false);
         self.traffic.consumed_by_transfer = prev_consumed;
         self.allow_cross_topology = prev;
+        if !index_ok {
+            return None;
+        }
         // A transfer of a borrowed tensor copies the tensor it points to, and the owner keeps it.
         let shared_borrow = matches!(&inner_ty, Type::Borrow { inner, is_mut: false, .. }
             if matches!(**inner, Type::Tensor(..)));
