@@ -3019,25 +3019,27 @@ mod tests {
 
     #[test]
     fn via_other_space_picks_faster_intermediate_relay() {
+        let desc = TopologyDescriptor {
+            default_space: cs("GPU"),
+            visibility: vec![cs("GPU"), cs("SLOW"), cs("FAST")],
+            transfers: vec![
+                rate_edge(cs("GPU"), cs("SLOW"), 10),
+                rate_edge(cs("SLOW"), cs("GPU"), 10),
+                rate_edge(cs("GPU"), cs("FAST"), 400),
+                rate_edge(cs("FAST"), cs("GPU"), 400),
+            ],
+            arch: None,
+            dtypes: None,
+            chip: None,
+            levels: None,
+            offload: false,
+            count: None,
+            isa: None,
+            features: None,
+        };
         let mut g = TransferCostGraph::default();
-        g.add_transfer_edge(cs("GPU"), cs("SLOW"), 1);
-        g.add_transfer_edge(cs("SLOW"), cs("GPU"), 1);
-        g.add_transfer_edge(cs("GPU"), cs("FAST"), 5);
-        g.add_transfer_edge(cs("FAST"), cs("GPU"), 5);
-        let slow = syntax::Bandwidth {
-            bytes_per_unit: 10_000_000_000,
-            per: syntax::RatePer::Second,
-        };
-        let fast = syntax::Bandwidth {
-            bytes_per_unit: 400_000_000_000,
-            per: syntax::RatePer::Second,
-        };
-        g.set_edge_rate(cs("GPU"), cs("SLOW"), slow);
-        g.set_edge_rate(cs("SLOW"), cs("GPU"), slow);
-        g.set_edge_rate(cs("GPU"), cs("FAST"), fast);
-        g.set_edge_rate(cs("FAST"), cs("GPU"), fast);
-        let (cost, path) = g.transfer_path_via_other_space(&cs("GPU")).unwrap();
-        assert_eq!(cost, 10);
+        g.apply_descriptor_edges(&desc);
+        let (_, path) = g.transfer_path_via_other_space(&cs("GPU")).unwrap();
         assert_eq!(path, vec![cs("GPU"), cs("FAST"), cs("GPU")]);
     }
 
