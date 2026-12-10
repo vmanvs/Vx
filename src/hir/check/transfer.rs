@@ -1714,6 +1714,20 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn is_same_place(
+        source_mem: &MemorySpace,
+        source_device: &DeviceEnd,
+        target_mem: &MemorySpace,
+        target_device: &DeviceEnd,
+    ) -> bool {
+        source_mem == target_mem
+            && match (source_device, target_device) {
+                (DeviceEnd::None, DeviceEnd::None) => true,
+                (DeviceEnd::Fixed(a), DeviceEnd::Fixed(b)) => a == b,
+                _ => false,
+            }
+    }
+
     /// Resolve where this transfer starts, where it ends, and how the hardware gets from one to
     /// the other. Reports the edge's own diagnostics on the way: capacity, and a host memory
     /// nothing declared. `None` when no route exists at all.
@@ -1790,14 +1804,11 @@ impl<'a> TypeChecker<'a> {
             .device
             .as_ref()
             .map_or(DeviceEnd::None, |d| self.device_end(d));
-        let cross_device = source_mem == target_mem
-            && match (&source_device, &target_device) {
-                (DeviceEnd::Fixed(a), DeviceEnd::Fixed(b)) => a != b,
-                (DeviceEnd::Fixed(_), DeviceEnd::Runtime(_))
-                | (DeviceEnd::Runtime(_), DeviceEnd::Fixed(_))
-                | (DeviceEnd::Runtime(_), DeviceEnd::Runtime(_)) => true,
-                _ => false,
-            };
+        let same_place =
+            Self::is_same_place(&source_mem, &source_device, &target_mem, &target_device);
+        // Any same-space transfer not provably on one device (different fixed devices, a runtime
+        // index, or one unnamed end) must route through another space instead of costing 0.
+        let cross_device = source_mem == target_mem && !same_place;
         t.shared = !cross_device
             && shared_borrow
             && self
@@ -2570,12 +2581,12 @@ impl<'a> TypeChecker<'a> {
             return Type::Unknown;
         };
 
-        let same_place = edge.source_mem == edge.target_mem
-            && match (&edge.source_device, &edge.target_device) {
-                (DeviceEnd::None, DeviceEnd::None) => true,
-                (DeviceEnd::Fixed(a), DeviceEnd::Fixed(b)) => a == b,
-                _ => false,
-            };
+        let same_place = Self::is_same_place(
+            &edge.source_mem,
+            &edge.source_device,
+            &edge.target_mem,
+            &edge.target_device,
+        );
         if same_place && !self.speculating {
             self.errors.warn(
                 crate::diagnostic::DiagnosticCode::W1022,
