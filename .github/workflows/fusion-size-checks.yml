@@ -1,0 +1,103 @@
+name: Throwaway - fusion keeps loops below size checks
+
+on:
+  push:
+    branches: [ 'ci/fusion-size-checks*' ]
+  workflow_dispatch:
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  check:
+    name: Run the test, then break the fix
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      TEST: tests/optimizations/pass/fusion_keeps_loops_below_size_checks.mlr
+      VXTEST: tests/optimizations/pass/fusion_joins_a_loop_with_a_size_check_into_a_later_loop.vx
+      PIPELINE: --pass-pipeline=builtin.module(vx-check-tensor-sizes,func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops))
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: false
+
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Build everything that the test harness needs
+        run: |
+          cargo build --release
+          scripts/build_solver_library.sh target/release/vxc
+          sudo apt-get install -y gdb > /dev/null
+
+      - name: Find where the Vx test crashes
+        continue-on-error: true
+        run: |
+          for action in --emit-mlir --emit-llvm; do
+            ./target/release/vxc $VXTEST -O2 $action > out.txt 2> err.txt; echo "vxc -O2 $action exited with $?"; tail -5 err.txt
+          done
+          gdb -batch -ex run -ex bt --args ./target/release/vxc $VXTEST -O2 --run 2>&1 | tail -60
+
+      - name: Print the IR of main around fusion
+        continue-on-error: true
+        run: |
+          cp ci-checks/VxLowering.debug.cpp src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+          ./target/release/vxc $VXTEST -O2 --emit-mlir 2>&1 > /dev/null | head -400
+          git checkout src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+
+      - name: Print what the passes make of the test
+        run: ./target/release/vxc $TEST -x mlir --action emit-mlir -X "mlir=$PIPELINE" 2>&1
+
+      - name: Run the RUN line with FileCheck
+        continue-on-error: true
+        run: |
+          ./target/release/vxc $TEST -x mlir --action emit-mlir -X "mlir=$PIPELINE" 2>&1 | FileCheck $TEST --implicit-check-not="memref<i8>"
+          echo "the RUN line passed"
+
+      - name: Write one test file for each function
+        run: python3 ci-checks/split_test.py $TEST split
+
+      - name: "Break 1: no tokens (the code on main)"
+        run: |
+          sed -i 's/affine::AffineForOp loop = checkedLoop(check);/affine::AffineForOp loop;/' src/dialect/VxLowering.cpp
+          git diff src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+          for f in split/*.mlr; do
+            if ./target/release/vxc $f -x mlir --action emit-mlir -X "mlir=$PIPELINE" 2>&1 | FileCheck $f --implicit-check-not="memref<i8>" --dump-input=never; then echo "PASS $f"; else echo "FAIL $f"; fi
+          done
+          git checkout src/dialect/VxLowering.cpp
+
+      - name: "Break 3: look only at the op right after a check"
+        run: |
+          sed -i 's/      if (!isa<vx::CheckSameSizeOp>(op) && !isMemoryEffectFree(op))/      if (true)/' src/dialect/VxLowering.cpp
+          git diff src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+          for f in split/*.mlr; do
+            if ./target/release/vxc $f -x mlir --action emit-mlir -X "mlir=$PIPELINE" 2>&1 | FileCheck $f --implicit-check-not="memref<i8>" --dump-input=never; then echo "PASS $f"; else echo "FAIL $f"; fi
+          done
+          git checkout src/dialect/VxLowering.cpp
