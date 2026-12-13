@@ -1,0 +1,98 @@
+name: Throwaway - which code generator the fill_of_an_if test checks
+
+on:
+  push:
+    branches: [ 'ci/fill-5113*' ]
+  workflow_dispatch:
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  check:
+    name: Run the test with and without the fix
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      T: tests/backend/pass/fill_of_an_if.vx
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: false
+
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Build vxc with the fix
+        run: |
+          git log -3 --format="%h %s"
+          cargo build --release --bin vxc
+
+      - name: "With the fix: the RUN line, as the test harness runs it"
+        run: |
+          set +e
+          VX_NO_AST_FALLBACK=1 VX_FLAT_DBG=1 ./target/release/vxc $T --action emit-mlir > flat_fixed.mlir 2>&1; echo "vxc exited with $?"
+          grep -n 'flat-codegen\|cond_br\|arith.constant\|linalg.fill' flat_fixed.mlir
+          if FileCheck $T < flat_fixed.mlir --dump-input=never; then echo "RESULT fixed flat RUN line: PASS"; else echo "RESULT fixed flat RUN line: FAIL"; fi
+
+      - name: "With the fix: the same CHECKs on the legacy code generator"
+        run: |
+          set +e
+          ./target/release/vxc $T --legacy-codegen --action emit-mlir > legacy_fixed.mlir 2>&1; echo "vxc exited with $?"
+          grep -n 'cond_br\|arith.constant\|linalg.fill\|^\^bb\|error' legacy_fixed.mlir
+          if FileCheck $T < legacy_fixed.mlir --dump-input=never; then echo "RESULT fixed legacy CHECKs: PASS"; else echo "RESULT fixed legacy CHECKs: FAIL"; fi
+
+      - name: "With the fix: run the program on both code generators"
+        run: |
+          set +e
+          VX_NO_AST_FALLBACK=1 ./target/release/vxc $T --run 2>&1 | tail -5; echo "RESULT fixed flat run exited with ${PIPESTATUS[0]}"
+          ./target/release/vxc $T --legacy-codegen --run 2>&1 | tail -5; echo "RESULT fixed legacy run exited with ${PIPESTATUS[0]}"
+
+      - name: "Without the fix: rebuild vxc"
+        run: |
+          sed -i 's/lower_fill_value(gen, fe, block, elem_ty)?/gen.generate_expr(fe, block)?/' src/codegen/lower/expr.rs
+          git diff src/codegen/lower/expr.rs
+          echo "call sites left: $(grep -c 'lower_fill_value(gen, fe' src/codegen/lower/expr.rs)"
+          cargo build --release --bin vxc
+
+      - name: "Without the fix: the RUN line, as the test harness runs it"
+        run: |
+          set +e
+          VX_NO_AST_FALLBACK=1 VX_FLAT_DBG=1 ./target/release/vxc $T --action emit-mlir > flat_broken.mlir 2>&1; echo "vxc exited with $?"
+          if FileCheck $T < flat_broken.mlir --dump-input=never; then echo "RESULT broken flat RUN line: PASS"; else echo "RESULT broken flat RUN line: FAIL"; fi
+          if diff flat_fixed.mlir flat_broken.mlir; then echo "RESULT flat MLIR is the same with and without the fix"; else echo "RESULT flat MLIR differs"; fi
+
+      - name: "Without the fix: the legacy code generator"
+        run: |
+          set +e
+          ./target/release/vxc $T --legacy-codegen --action emit-mlir > legacy_broken.mlir 2>&1; echo "vxc exited with $?"
+          grep -n 'linalg.fill\|error\|scalar' legacy_broken.mlir | head -20
+          if FileCheck $T < legacy_broken.mlir --dump-input=never; then echo "RESULT broken legacy CHECKs: PASS"; else echo "RESULT broken legacy CHECKs: FAIL"; fi
+
+      - name: "Without the fix: run the program on both code generators"
+        run: |
+          set +e
+          VX_NO_AST_FALLBACK=1 ./target/release/vxc $T --run 2>&1 | tail -5; echo "RESULT broken flat run exited with ${PIPESTATUS[0]}"
+          ./target/release/vxc $T --legacy-codegen --run 2>&1 | tail -5; echo "RESULT broken legacy run exited with ${PIPESTATUS[0]}"
