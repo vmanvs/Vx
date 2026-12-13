@@ -1,0 +1,129 @@
+name: Throwaway - fusion keeps loops below size checks
+
+on:
+  push:
+    branches: [ 'ci/fusion-size-checks*' ]
+  workflow_dispatch:
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  check:
+    name: Run the test, then break the fix
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      TEST: tests/optimizations/pass/fusion_keeps_loops_below_size_checks.mlr
+      VXTEST: tests/optimizations/pass/fusion_skips_a_function_with_a_size_check_in_a_loop.vx
+      PIPELINE: --pass-pipeline=builtin.module(vx-check-tensor-sizes,func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops))
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: false
+
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Build everything that the test harness needs
+        run: |
+          cargo build --release
+          scripts/build_solver_library.sh target/release/vxc
+
+      - name: Check the format of the new Vx test
+        run: ./target/release/vx-format --check $VXTEST
+
+      - name: Run the Vx test
+        run: |
+          set +e
+          ./target/release/vxc $VXTEST -O2 --run > vx.out 2>&1; echo "vxc exited with $?"; tail -5 vx.out
+          if FileCheck $VXTEST < vx.out; then echo "PASS $VXTEST"; else echo "FAIL $VXTEST"; fi
+
+      - name: Print what the passes make of the test
+        run: ./target/release/vxc $TEST -x mlir --action emit-mlir -X "mlir=$PIPELINE" 2>&1
+
+      - name: Run the RUN line with FileCheck
+        continue-on-error: true
+        run: |
+          ./target/release/vxc $TEST -x mlir --action emit-mlir -X "mlir=$PIPELINE" 2>&1 | FileCheck $TEST --implicit-check-not="memref<i8>"
+          echo "RESULT the RUN line passed"
+
+      - name: Write one test file for each function
+        run: python3 ci-checks/split_test.py $TEST split
+
+      - name: "Break 1: no tokens"
+        run: |
+          set +e
+          sed -i 's/affine::AffineForOp loop = checkedLoop(check);/affine::AffineForOp loop;/' src/dialect/VxLowering.cpp
+          git diff src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+          for f in split/*.mlr; do
+            if ./target/release/vxc $f -x mlir --action emit-mlir -X "mlir=$PIPELINE" 2>&1 | FileCheck $f --implicit-check-not="memref<i8>" --dump-input=never; then echo "PASS $f"; else echo "FAIL $f"; fi
+          done
+          git checkout src/dialect/VxLowering.cpp
+
+      - name: "Break 2: leave the tokens in the code"
+        run: |
+          set +e
+          sed -i 's/^    removeTokens(tokens);$/    (void)tokens;/' src/dialect/VxLowering.cpp
+          git diff src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+          for f in split/*.mlr; do
+            if ./target/release/vxc $f -x mlir --action emit-mlir -X "mlir=$PIPELINE" 2>&1 | FileCheck $f --implicit-check-not="memref<i8>" --dump-input=never; then echo "PASS $f"; else echo "FAIL $f"; fi
+          done
+          git checkout src/dialect/VxLowering.cpp
+
+      - name: "Break 3: no check for ops that fusion cannot read"
+        run: |
+          set +e
+          sed -i 's/               !fusionKnowsTheBuffer(op))/               false)/' src/dialect/VxLowering.cpp
+          git diff src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+          ./target/release/vxc $VXTEST -O2 --run > vx.out 2>&1; echo "vxc exited with $?"; tail -5 vx.out
+          if FileCheck $VXTEST < vx.out; then echo "PASS $VXTEST"; else echo "FAIL $VXTEST"; fi
+          git checkout src/dialect/VxLowering.cpp
+
+      - name: "The code on main, with the Vx test"
+        run: |
+          set +e
+          git log -3 --format="%h %s"
+          git show HEAD~2:src/dialect/VxLowering.cpp > src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+          ./target/release/vxc $VXTEST -O2 --run > vx.out 2>&1; echo "vxc exited with $?"; tail -5 vx.out
+          if FileCheck $VXTEST < vx.out; then echo "PASS $VXTEST"; else echo "FAIL $VXTEST"; fi
+          git checkout src/dialect/VxLowering.cpp
+          cargo build --release --bin vxc
+
+      # This runs every test in tests/optimizations/pass, as the full CI does.
+      - name: Run tests/optimizations through the test harness
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          cargo test --release --test integration_test test_optimizations -- --nocapture > harness.log 2>&1 || status=$?
+          grep -v '^Running test_optimizations on' harness.log | tail -120
+          echo "lines about the new tests:"
+          grep -n 'fusion_keeps_loops\|fusion_skips' harness.log || true
+          exit ${status:-0}

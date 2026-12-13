@@ -14870,9 +14870,30 @@ struct FuseAndTileLoopsPass
       else if (isa<memref::AllocOp, memref::AllocaOp>(op) &&
                usedByLoopAndByAnotherBlock(op->getResult(0)))
         reason = "a buffer that a loop uses has a user in another block";
+      else if (op->getParentOfType<affine::AffineForOp>() &&
+               !fusionKnowsTheBuffer(op))
+        reason = "a loop holds an op that reads or writes memory, and is no "
+                 "load or store";
       return reason ? WalkResult::interrupt() : WalkResult::advance();
     });
     return reason;
+  }
+
+  // False if `op` is in a loop nest, and fusion cannot find the buffer that it
+  // reads or writes. Fusion compares the buffers of the reads and writes of
+  // two loop nests. It finds the buffer only for a load or a store, and any
+  // other op, such as a size check, crashed vxc.
+  static bool fusionKnowsTheBuffer(Operation *op) {
+    if (isa<affine::AffineReadOpInterface, affine::AffineWriteOpInterface,
+            memref::LoadOp, memref::StoreOp>(op))
+      return true;
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!effects)
+      return op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+             llvm::none_of(op->getOperandTypes(),
+                           [](Type t) { return isa<MemRefType>(t); });
+    return !effects.hasEffect<MemoryEffects::Read>() &&
+           !effects.hasEffect<MemoryEffects::Write>();
   }
 
   // True if an `affine.for` in one block uses `buffer`, and another block of
