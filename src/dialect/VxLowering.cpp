@@ -14934,17 +14934,23 @@ struct FuseAndTileLoopsPass
   // So each check gets a buffer of its own, a token. A store to the token goes
   // where the check is, and the innermost loop of the checked op loads the
   // token. The loop then depends on the store. No other loop uses the token, so
-  // fusion of the other loops does not change. Returns the tokens.
-  static SmallVector<Value> addTokens(func::FuncOp func) {
-    SmallVector<Value> tokens;
+  // fusion of the other loops does not change.
+  //
+  // A check can be in the body of a loop. Fusion can copy that body, with its
+  // token, into another loop and erase the first loop. So an attribute marks
+  // each token, and `removeTokens` finds the tokens again after fusion.
+  static constexpr llvm::StringLiteral tokenAttr = "vx.size_check_token";
+
+  static void addTokens(func::FuncOp func) {
     func.walk([&](vx::CheckSameSizeOp check) {
       affine::AffineForOp loop = checkedLoop(check);
       if (!loop)
         return;
       OpBuilder b(check);
       Location loc = check.getLoc();
-      Value token =
+      auto token =
           b.create<memref::AllocaOp>(loc, MemRefType::get({}, b.getI8Type()));
+      token->setAttr(tokenAttr, b.getUnitAttr());
       Value zero = b.create<arith::ConstantIntOp>(loc, b.getI8Type(), 0);
       b.create<memref::StoreOp>(loc, zero, token);
       // A load in the innermost loop keeps the nest perfect.
@@ -14952,16 +14958,19 @@ struct FuseAndTileLoopsPass
       affine::getPerfectlyNestedLoops(nest, loop);
       b.setInsertionPointToStart(nest.back().getBody());
       b.create<affine::AffineLoadOp>(loc, token);
-      tokens.push_back(token);
     });
-    return tokens;
   }
 
   // Removes each token and its users. Fusion can copy a load of a token into
   // another loop, and each copy is a user too.
-  static void removeTokens(ArrayRef<Value> tokens) {
-    for (Value token : tokens) {
-      for (Operation *user : llvm::make_early_inc_range(token.getUsers())) {
+  static void removeTokens(func::FuncOp func) {
+    SmallVector<memref::AllocaOp> tokens;
+    func.walk([&](memref::AllocaOp alloca) {
+      if (alloca->hasAttr(tokenAttr))
+        tokens.push_back(alloca);
+    });
+    for (memref::AllocaOp token : tokens) {
+      for (Operation *user : llvm::make_early_inc_range(token->getUsers())) {
         Operation *value = nullptr;
         if (auto store = dyn_cast<memref::StoreOp>(user))
           value = store.getValueToStore().getDefiningOp();
@@ -14969,7 +14978,7 @@ struct FuseAndTileLoopsPass
         if (value && value->use_empty())
           value->erase();
       }
-      token.getDefiningOp()->erase();
+      token->erase();
     }
   }
 
@@ -14984,9 +14993,9 @@ struct FuseAndTileLoopsPass
     func::FuncOp func = getOperation();
     if (reasonToSkip(func))
       return;
-    SmallVector<Value> tokens = addTokens(func);
+    addTokens(func);
     bool fused = run(func, "affine-loop-fusion");
-    removeTokens(tokens);
+    removeTokens(func);
     if (!fused || !run(func, "affine-loop-tile"))
       signalPassFailure();
   }
