@@ -1,0 +1,91 @@
+name: Throwaway - fusion and the division check, with and without the fix
+
+on:
+  push:
+    branches: [ 'probe/consteval-timing' ]
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  check:
+    name: Run the tests with the fix and without it
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      P: tests/frontend/fail/a_zero_divisor_stops_the_program_after_loop_fusion.vx
+      M: tests/optimizations/pass/fusion_keeps_loops_below_division_checks.mlr
+      F: src/dialect/VxLowering.cpp
+      PIPE: builtin.module(vx-check-integer-division,func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops))
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: false
+
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Build vxc and the runtime with the fix
+        run: |
+          git log -3 --format="%h %s"
+          cargo build --release --bin vxc
+          cargo build --release -p vx_std_core
+          ls target/release/libvx_std_core.so
+
+      - name: "With the fix"
+        run: |
+          set +e
+          export PATH="$PWD/target/release:$PATH"
+          for flags in "" "--legacy-codegen" "-O2" "-O2 --legacy-codegen"; do
+            vxc $P $flags > out.txt 2>&1; code=$?
+            echo "program [$flags] exited with $code: $(head -c 300 out.txt | tr '\n' ' ')"
+            if FileCheck $P < out.txt --dump-input=never 2> fc.txt; then echo "RESULT fixed program [$flags]: PASS"; else echo "RESULT fixed program [$flags]: FAIL"; head -5 fc.txt; fi
+          done
+          vxc $M -x mlir --action emit-mlir -X mlir=--pass-pipeline="$PIPE" > fixed.mlir 2>&1
+          echo "--- order of checks and loops, with the fix"
+          grep -nE 'func.func|cf.assert|arith.divsi|affine.for|scf.for|memref<i8>' fixed.mlir
+          if FileCheck $M --implicit-check-not="memref<i8>" < fixed.mlir --dump-input=never 2> fc.txt; then echo "RESULT fixed mlr: PASS"; else echo "RESULT fixed mlr: FAIL"; head -10 fc.txt; fi
+          echo "--- with no read of a[0] between the fill and the division (information only)"
+          sed -e '/%first = affine.load/d' -e 's/arith.addi %r, %first/arith.addi %r, %r/' $M > noread.mlr
+          vxc noread.mlr -x mlir --action emit-mlir -X mlir=--pass-pipeline="$PIPE" 2>&1 | sed -n '/func.func/,$p'
+
+      - name: "Without the fix: a cf.assert is no check"
+        run: |
+          sed -i 's/return isa<vx::CheckSameSizeOp, cf::AssertOp>(op);/return isa<vx::CheckSameSizeOp>(op);/' $F
+          git diff $F | grep '^[-+] '
+          cargo build --release --bin vxc
+          set +e
+          export PATH="$PWD/target/release:$PATH"
+          for flags in "" "--legacy-codegen" "-O2" "-O2 --legacy-codegen"; do
+            vxc $P $flags > out.txt 2>&1; code=$?
+            echo "program [$flags] exited with $code: $(head -c 300 out.txt | tr '\n' ' ')"
+            if FileCheck $P < out.txt --dump-input=never 2> fc.txt; then echo "RESULT broken program [$flags]: PASS"; else echo "RESULT broken program [$flags]: FAIL"; head -5 fc.txt; fi
+          done
+          vxc $M -x mlir --action emit-mlir -X mlir=--pass-pipeline="$PIPE" > broken.mlir 2>&1
+          echo "--- order of checks and loops, without the fix"
+          grep -nE 'func.func|cf.assert|arith.divsi|affine.for|scf.for|memref<i8>' broken.mlir
+          if FileCheck $M --implicit-check-not="memref<i8>" < broken.mlir --dump-input=never 2> fc.txt; then echo "RESULT broken mlr: PASS"; else echo "RESULT broken mlr: FAIL"; head -10 fc.txt; fi
+          echo "--- the whole function, without the fix"
+          sed -n '/func.func/,$p' broken.mlir
