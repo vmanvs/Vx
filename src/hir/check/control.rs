@@ -1610,7 +1610,7 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
                 let through_a_reference =
-                    !record.path.is_empty() && self.is_reference_variable(base);
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
                 if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -1672,7 +1672,7 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
                 let through_a_reference =
-                    !record.path.is_empty() && self.is_reference_variable(base);
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
                 if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -2509,7 +2509,6 @@ impl<'a> TypeChecker<'a> {
                 let mut captured_vars: Vec<(crate::symbol::Symbol, Type)> =
                     captured_vars_map.into_iter().collect();
                 captured_vars.sort_by(|a, b| a.0.cmp(&b.0)); // Stable layout
-                self.check_captures_not_broadcasts(&captured_vars, &capture_uses, &b, &e.span);
 
                 // A body that moves a capture can run only once.
                 let moved_capture = captured_vars

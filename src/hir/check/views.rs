@@ -18,6 +18,7 @@
 
 use super::super::*;
 use crate::hir::env::RefProvenance;
+use crate::hir::places::{self, Reindex};
 
 /// What a view borrows: each tensor it may point into, with the path inside it, and where
 /// those tensors live (`None` when the checker cannot tell). A view chosen by an `if` or a
@@ -74,16 +75,6 @@ impl View {
     }
 }
 
-/// `outer` followed by `inner`, where a range at the end of `outer` takes the first index of
-/// `inner` into itself (see `places::RANGE_INDEX`).
-fn joined_path(outer: &[String], inner: &[String]) -> Vec<String> {
-    let mut path = outer.to_vec();
-    for element in inner {
-        crate::hir::places::push_path_element(&mut path, element.clone());
-    }
-    path
-}
-
 impl<'a> TypeChecker<'a> {
     /// The view `expr` makes, when it makes one, and its value is a tensor: a field or index
     /// chain, `t.reshape(..)` without `PadMode::Pad`, `t.broadcast(..)`, a view variable, or an `if` or `match` whose value is one of
@@ -108,7 +99,21 @@ impl<'a> TypeChecker<'a> {
                     Expr::Identifier(id) => self.view_into(id.name.to_string(), Vec::new()),
                     base => self.view_of(base, ty)?,
                 };
-                view.repeats |= mc.method_name.as_ref() == "broadcast";
+                let is_broadcast = mc.method_name.as_ref() == "broadcast";
+                let owner_reindex =
+                    if is_broadcast || view.repeats || matches!(&*mc.base, Expr::MethodCall(_)) {
+                        Reindex::Unknown
+                    } else {
+                        self.reshape_reindex(&mc.base, ty)
+                    };
+                for (_, path) in &mut view.owners {
+                    places::push_reindex(path, owner_reindex);
+                }
+                // The reference can already point into a view with a different shape.
+                for (_, path) in &mut view.behind {
+                    places::push_reindex(path, Reindex::Unknown);
+                }
+                view.repeats |= is_broadcast;
                 Some(view)
             }
             Expr::If(i) => {
@@ -141,6 +146,35 @@ impl<'a> TypeChecker<'a> {
             )
     }
 
+    fn reshape_reindex(&self, base: &Expr, result: &Type) -> Reindex {
+        let base_ty = match self.check_expr_type_probe(base) {
+            Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, _) => *inner,
+            other => other,
+        };
+        match (
+            Self::elements_per_index(&base_ty),
+            Self::elements_per_index(result),
+        ) {
+            (Some(before), Some(after)) => Reindex::Reshape { before, after },
+            _ => Reindex::Unknown,
+        }
+    }
+
+    fn elements_per_index(ty: &Type) -> Option<u64> {
+        let Type::Tensor(_, dims, _) = ty else {
+            return None;
+        };
+        let (rows, rest) = dims.split_first()?;
+        if rows.literal()?.parse::<u64>().ok()? == 0 {
+            return None;
+        }
+        let mut size = 1u64;
+        for dim in rest {
+            size = size.checked_mul(dim.literal()?.parse().ok()?)?;
+        }
+        (size > 0).then_some(size)
+    }
+
     /// The views a block's value can be: its last expression, looked into when it is itself
     /// an `if` or a `match`. A `return` leaves the function, so it is not the block's value.
     fn tail_views(&self, stmts: &[Statement], ty: &Type) -> Vec<View> {
@@ -158,7 +192,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(outer) = self.borrow.views.get(root.as_str()) {
             let extend = |list: &[(String, Vec<String>)]| {
                 list.iter()
-                    .map(|(o, p)| (o.clone(), joined_path(p, &path)))
+                    .map(|(o, p)| (o.clone(), places::join_paths(p, &path)))
                     .collect()
             };
             return View {
@@ -176,17 +210,22 @@ impl<'a> TypeChecker<'a> {
             };
             // `rq[1]` with `rq = &q` points into `q`: the view keeps `q` borrowed after
             // `rq`'s last use.
+            let repeats = self.is_broadcast_place(&root, &path);
             let behind = self
                 .borrow
                 .borrowed_by(&root)
                 .into_iter()
-                .map(|(o, p)| (o, joined_path(&p, &path)))
+                .map(|(o, p)| (o, places::join_paths(&p, &path)))
                 .collect();
+            let mut owner_path = path;
+            if repeats {
+                places::collapse_indices(&mut owner_path);
+            }
             return View {
-                owners: vec![(root, path)],
+                owners: vec![(root, owner_path)],
                 behind,
                 provenance,
-                repeats: false,
+                repeats,
             };
         }
         let provenance = match root_ty {
@@ -195,11 +234,16 @@ impl<'a> TypeChecker<'a> {
             // whose value is this view.
             None => Some(RefProvenance::Local(self.current_scope_depth() + 1)),
         };
+        let repeats = self.is_broadcast_place(&root, &path);
+        let mut owner_path = path;
+        if repeats {
+            places::collapse_indices(&mut owner_path);
+        }
         View {
-            owners: vec![(root, path)],
+            owners: vec![(root, owner_path)],
             behind: Vec::new(),
             provenance,
-            repeats: false,
+            repeats,
         }
     }
 
@@ -458,6 +502,131 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Does `root` at `path` reach a broadcast view or broadcast reference in its current scope?
+    /// A broadcast repeats elements, so different indices on that place can alias.
+    pub(crate) fn is_broadcast_place(&self, root: &str, path: &[String]) -> bool {
+        let Some(scope) = self.scope_of(root) else {
+            return false;
+        };
+        self.borrow.broadcast_places[scope]
+            .iter()
+            .any(|(name, prefix)| name == root && path.starts_with(prefix))
+    }
+
+    /// Collect field paths inside `expr` that produce or hold a broadcast view or reference.
+    pub(crate) fn expr_broadcast_fields(&self, expr: &Expr) -> Vec<Vec<String>> {
+        fn tail(stmts: &[Statement]) -> Option<&Expr> {
+            match stmts.last() {
+                Some(Statement::ExprStmt(e)) if !e.has_semi => Some(&e.expr),
+                _ => None,
+            }
+        }
+        fn walk(
+            checker: &TypeChecker<'_>,
+            expr: &Expr,
+            prefix: &mut Vec<String>,
+            out: &mut Vec<Vec<String>>,
+        ) {
+            match expr {
+                Expr::MethodCall(mc) if mc.method_name.as_ref() == "broadcast" => {
+                    out.push(prefix.clone());
+                }
+                Expr::MethodCall(mc)
+                    if mc.method_name.as_ref() == "reshape" && !mc.is_padding_reshape() =>
+                {
+                    walk(checker, &mc.base, prefix, out);
+                }
+                Expr::Borrow(b) => walk(checker, &b.expr, prefix, out),
+                Expr::Dereference(d) => walk(checker, &d.expr, prefix, out),
+                Expr::Identifier(_) | Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
+                    let Some((root, path)) = TypeChecker::extract_base_and_path(expr) else {
+                        match expr {
+                            Expr::IndexAccess(ix) => walk(checker, &ix.base, prefix, out),
+                            Expr::MemberAccess(m) => walk(checker, &m.base, prefix, out),
+                            _ => {}
+                        }
+                        return;
+                    };
+                    let Some(scope) = checker.scope_of(&root) else {
+                        return;
+                    };
+                    for (name, field_path) in &checker.borrow.broadcast_places[scope] {
+                        if name != &root {
+                            continue;
+                        }
+                        if path.starts_with(field_path) {
+                            out.push(prefix.clone());
+                        } else if field_path.starts_with(&path) {
+                            let mut combined = prefix.clone();
+                            combined.extend(field_path[path.len()..].iter().cloned());
+                            out.push(combined);
+                        }
+                    }
+                }
+                Expr::StructInit(s) => {
+                    for (field, val) in &s.fields {
+                        prefix.push(field.to_string());
+                        walk(checker, val, prefix, out);
+                        prefix.pop();
+                    }
+                }
+                Expr::If(i) => {
+                    if let Some(e) = tail(&i.then_block) {
+                        walk(checker, e, prefix, out);
+                    }
+                    if let Some(e) = i.else_block.as_deref().and_then(tail) {
+                        walk(checker, e, prefix, out);
+                    }
+                }
+                Expr::Match(m) => {
+                    for arm in &m.arms {
+                        if let Some(e) = tail(&arm.body) {
+                            walk(checker, e, prefix, out);
+                        }
+                    }
+                }
+                Expr::UnsafeBlock(u) => {
+                    if let Some(e) = tail(&u.stmts) {
+                        walk(checker, e, prefix, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut prefix = Vec::new();
+        let mut out = Vec::new();
+        walk(self, expr, &mut prefix, &mut out);
+        out
+    }
+
+    pub(crate) fn record_broadcast_places(&mut self, name: &str, fields: Vec<Vec<String>>) {
+        if self.speculating {
+            return;
+        }
+        if let Some(scope) = self.scope_of(name) {
+            self.borrow.broadcast_places[scope].retain(|(var, _)| var != name);
+        }
+        self.add_broadcast_places(name, &[], fields);
+    }
+
+    pub(crate) fn add_broadcast_places(
+        &mut self,
+        root: &str,
+        prefix: &[String],
+        fields: Vec<Vec<String>>,
+    ) {
+        if self.speculating {
+            return;
+        }
+        if let Some(scope) = self.scope_of(root) {
+            for field_path in fields {
+                let mut combined = prefix.to_vec();
+                combined.extend(field_path);
+                self.borrow.broadcast_places[scope].insert((root.to_string(), combined));
+            }
+        }
+    }
+
     /// Whether `expr` is a broadcast, or a view made from one, such as a row of it. A broadcast
     /// repeats elements with a stride of 0, so its elements are not in one block of memory.
     pub(crate) fn repeats(&self, expr: &Expr) -> bool {
@@ -468,11 +637,13 @@ impl<'a> TypeChecker<'a> {
                 "reshape" => self.repeats(&mc.base),
                 _ => false,
             },
-            Expr::Identifier(id) => self
-                .borrow
-                .views
-                .get(id.name.as_ref())
-                .is_some_and(|v| v.repeats),
+            Expr::Identifier(id) => {
+                self.borrow
+                    .views
+                    .get(id.name.as_ref())
+                    .is_some_and(|v| v.repeats)
+                    && self.is_broadcast_place(id.name.as_ref(), &[])
+            }
             Expr::IndexAccess(ix) => self.repeats(&ix.base),
             Expr::MemberAccess(m) => self.repeats(&m.base),
             Expr::Borrow(b) => self.repeats(&b.expr),
@@ -507,58 +678,6 @@ impl<'a> TypeChecker<'a> {
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span())),
         );
-    }
-
-    /// E4018 for each tensor that a closure captures and that is a broadcast, or a view made from
-    /// one. The closure keeps a reference to the tensor, which needs its elements in one block
-    /// of memory. The error points at the first use of the tensor in `body`. A closure in `body`
-    /// that captures the tensor reported it already.
-    pub(crate) fn check_captures_not_broadcasts(
-        &mut self,
-        captures: &[(crate::symbol::Symbol, Type)],
-        uses: &[(crate::symbol::Symbol, crate::syntax::Span)],
-        body: &Expr,
-        closure: &crate::syntax::Span,
-    ) {
-        if self.speculating {
-            return;
-        }
-        let mut inner_closures = Vec::new();
-        crate::syntax::visit_expr(body, &mut |e| {
-            if let Expr::StructInit(s) = e {
-                if s.made_by_the_compiler && s.name.starts_with("Closure_") {
-                    inner_closures.push(s.span);
-                }
-            }
-        });
-        for (name, ty) in captures {
-            let repeats = self
-                .borrow
-                .views
-                .get(name.as_ref())
-                .is_some_and(|v| v.repeats);
-            if !repeats || !matches!(ty, Type::Tensor(..)) {
-                continue;
-            }
-            let mut used_here = uses.iter().filter(|(used, _)| used == name).peekable();
-            let at = match used_here.peek() {
-                None => *closure,
-                Some(_) => match used_here.find(|(_, span)| !inner_closures.contains(span)) {
-                    Some((_, span)) => *span,
-                    None => continue,
-                },
-            };
-            self.errors.error_with_code(
-                crate::diagnostic::DiagnosticCode::E4018,
-                format!(
-                    "this closure captures `{name}`, which is a broadcast or a view made from \
-                     one. A closure needs the elements of a tensor that it captures in one \
-                     block of memory. A broadcast repeats its elements and does not copy them. \
-                     Capture a copy, made with `.clone()`"
-                ),
-                Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
-            );
-        }
     }
 
     /// E4019 when `place`, which `what` changes, is a broadcast or a view made from one. An

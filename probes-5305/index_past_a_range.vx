@@ -1,0 +1,14 @@
+// `a` is rows 0 and 1, `b` is rows 2 and 3. The index 2 is past the end of `a`.
+fn split(i : i32) -> i32 {
+  let mut q = Tensor<i32, [4, 1]>::fill(0);
+  let mut a = q[0..2];
+  let mut b = q[2..4];
+  b[0][0] = 7;
+  a[i][0] = 1;
+  return b[0][0];
+}
+
+fn main() -> i32 {
+  println!("b[0][0] is {}", split(2));
+  return 0;
+}

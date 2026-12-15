@@ -30,7 +30,6 @@ pub mod closure_copies;
 pub mod control;
 pub mod drop_waits;
 pub mod drops;
-pub mod element_writes;
 pub mod else_if_uses;
 pub mod escape;
 pub mod extent_names;

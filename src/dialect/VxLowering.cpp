@@ -7832,11 +7832,10 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     return BufferOrigin::Borrowed;
   }
   Operation *def = v.getDefiningOp();
-  // In a task, a heap buffer of the function that started it. After a join,
-  // the tensor that the task gave. In the call of a closure, a tensor that the
-  // closure holds and its body moves.
-  if (def && (def->hasAttr("vx.task_takes") || def->hasAttr("vx.task_gives") ||
-              def->hasAttr("vx.closure_takes")))
+  // In a task, a heap buffer of the function that started it. In the call of
+  // a closure, a tensor that the closure holds and its body moves.
+  if (def &&
+      (def->hasAttr("vx.task_takes") || def->hasAttr("vx.closure_takes")))
     return BufferOrigin::Heap;
   // A spawn region's value: a buffer made outside the region and handed out.
   if (auto spawn = dyn_cast_or_null<vx::SpawnOp>(def)) {
@@ -8923,14 +8922,9 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
           LLVM::GEPOp::create(
               jb, loc, ptrTy, envType, doneEnv,
               ArrayRef<LLVM::GEPArg>{0, int32_t(*resultField)}));
-      if (v.getType() != result.getType()) {
-        auto cast =
-            UnrealizedConversionCastOp::create(jb, loc, result.getType(), v);
-        // A tensor that the task gives: the function that joins it owns it.
-        if (isa<MemRefType>(result.getType()))
-          cast->setAttr("vx.task_gives", UnitAttr::get(ctx));
-        v = cast.getResult(0);
-      }
+      if (v.getType() != result.getType())
+        v = UnrealizedConversionCastOp::create(jb, loc, result.getType(), v)
+                .getResult(0);
       use->set(v);
     }
   }
@@ -15107,46 +15101,38 @@ struct FuseAndTileLoopsPass
     });
   }
 
-  // A size check, or a `cf.assert` such as the check of an integer division.
-  static bool isCheck(Operation *op) {
-    return isa<vx::CheckSameSizeOp, cf::AssertOp>(op);
-  }
-
-  // The loop nest of the linalg op that `check` is for, or null.
+  // The loop nest of the linalg op that `check` compares the sizes of, or null.
   // `vx-linalg-to-affine-loops` put the loops of the op where the op was, and
   // the checks of the op are right before it.
   // Other checks and the ops that compute sizes can be between them. Any other
   // op means that the op became no `affine.for`: an `scf.for`, or no loop.
-  static affine::AffineForOp checkedLoop(Operation *check) {
+  static affine::AffineForOp checkedLoop(vx::CheckSameSizeOp check) {
     for (Operation *op = check->getNextNode(); op; op = op->getNextNode()) {
       if (auto loop = dyn_cast<affine::AffineForOp>(op))
         return loop;
-      if (!isCheck(op) && !isMemoryEffectFree(op))
+      if (!isa<vx::CheckSameSizeOp>(op) && !isMemoryEffectFree(op))
         return {};
     }
     return {};
   }
 
-  // Fusion moves a loop as high as the ops that it depends on let it. A check
-  // writes no buffer, so no loop depends on it, and fusion could move the loop
-  // of the checked op above its check. The loop then read past the end of a
-  // tensor, or divided by zero, before the check stopped the program.
+  // Fusion moves a loop as high as the ops that it depends on let it. A size
+  // check writes no buffer, so no loop depends on it, and fusion could move the
+  // loop of the checked op above its check. The loop then read past the end of
+  // a tensor before the check stopped the program.
   //
   // So each check gets a buffer of its own, a token. A store to the token goes
-  // right after the check, and the innermost loop of the checked op loads the
+  // where the check is, and the innermost loop of the checked op loads the
   // token. The loop then depends on the store. No other loop uses the token, so
   // fusion of the other loops does not change. Returns the tokens.
   static SmallVector<Value> addTokens(func::FuncOp func) {
     SmallVector<Value> tokens;
-    func.walk([&](Operation *check) {
-      if (!isCheck(check))
-        return;
+    func.walk([&](vx::CheckSameSizeOp check) {
       affine::AffineForOp loop = checkedLoop(check);
       if (!loop)
         return;
-      OpBuilder b(check->getContext());
-      b.setInsertionPointAfter(check);
-      Location loc = check->getLoc();
+      OpBuilder b(check);
+      Location loc = check.getLoc();
       Value token =
           b.create<memref::AllocaOp>(loc, MemRefType::get({}, b.getI8Type()));
       Value zero = b.create<arith::ConstantIntOp>(loc, b.getI8Type(), 0);

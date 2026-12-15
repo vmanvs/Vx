@@ -966,9 +966,6 @@ pub struct TypeChecker<'a> {
     /// The integer type of the end of each `for` loop over a range, as `$end_N`. A loop reads its
     /// end once, so the name holds that value also after the body changes the variables of `b`.
     pub(crate) end_values: Vec<ElementType>,
-    /// The integer type of each `$body_N`, the value of a variable of a loop body at the end of a
-    /// pass. It has entries only while the checker proves the invariants for the next pass.
-    pub(crate) body_values: Vec<Option<ElementType>>,
     /// The raw-pointer facts of the body being checked.
     pub(crate) pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
     /// The last id given to a base or a fact. Never saved or restored, so that two branches
@@ -1113,7 +1110,6 @@ impl<'a> TypeChecker<'a> {
             old_values: crate::hir::check::old_values::OldValues::default(),
             exit_values: Vec::new(),
             end_values: Vec::new(),
-            body_values: Vec::new(),
             pointer_facts: Default::default(),
             pointer_fact_ids: 0,
             method_call_written: None,
@@ -1155,6 +1151,9 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .bound_behind_ref
             .push(std::collections::HashSet::new());
+        self.borrow
+            .broadcast_places
+            .push(std::collections::HashSet::new());
         self.consteval.env.push(Default::default());
     }
 
@@ -1180,6 +1179,9 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .bound_behind_ref
             .push(std::collections::HashSet::new());
+        self.borrow
+            .broadcast_places
+            .push(std::collections::HashSet::new());
         self.consteval.env.push(Default::default());
     }
 
@@ -1203,6 +1205,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
+        self.borrow.broadcast_places.pop();
         self.consteval.env.pop();
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
@@ -1360,6 +1363,9 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(bound) = self.borrow.bound_behind_ref.last_mut() {
             bound.remove(&name);
+        }
+        if let Some(broadcasts) = self.borrow.broadcast_places.last_mut() {
+            broadcasts.retain(|(var, _)| var != &name);
         }
         // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
         self.forget_value_facts_about(&name);
@@ -2544,6 +2550,7 @@ impl<'a> TypeChecker<'a> {
         let outer_moved = self.borrow.moved_vars.split_off(1);
         let outer_mutable = self.borrow.mutable_vars.split_off(1);
         let outer_bound = self.borrow.bound_behind_ref.split_off(1);
+        let outer_broadcasts = self.borrow.broadcast_places.split_off(1);
         let outer_consteval = self.consteval.env.split_off(1);
         // Nor is the body inside a closure of the caller, so its variables are not captures.
         let outer_closure_depths = std::mem::take(&mut self.mono.closure_depths);
@@ -2812,6 +2819,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.moved_vars.extend(outer_moved);
         self.borrow.mutable_vars.extend(outer_mutable);
         self.borrow.bound_behind_ref.extend(outer_bound);
+        self.borrow.broadcast_places.extend(outer_broadcasts);
         self.consteval.env.extend(outer_consteval);
         self.mono.closure_depths = outer_closure_depths;
         self.mono.closure_captures_stack = outer_captures;

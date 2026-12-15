@@ -9,9 +9,8 @@
 // the parameter of `main`, `fn main(root : Root) -> i32`, and passes each one on to the code that
 // needs it. A library gets only the capabilities that its caller passes. So a library that gets
 // no `&Files` cannot open a file, a library that gets no `&Network` cannot open a connection, a
-// library that gets no `&Environment` cannot read an environment variable, a library that gets
-// no `&Processes` cannot start another program, and a library that gets no `&Entropy` cannot read
-// random bytes.
+// library that gets no `&Environment` cannot read an environment variable, and a library that gets
+// no `&Processes` cannot start another program.
 // `docs/discussions/capability_types.md` explains the design.
 //
 // The command line is data, not a right. So it is not in `Root`. A `main` that wants it takes a
@@ -19,7 +18,6 @@
 //===----------------------------------------------------------------------===//
 
 import core::ptr;
-import std::entropy;
 import std::env;
 import std::fs;
 import std::io;
@@ -43,8 +41,6 @@ struct Root {
   stdin : Stdin,
   stdout : Stdout,
   stderr : Stderr,
-  // The right to read random bytes from the operating system.
-  entropy : Entropy,
   invariant true,
 }
 
@@ -58,8 +54,7 @@ pub unsafe fn root_of_the_program() -> Root {
     processes : unsafe { processes_of_the_program() },
     stdin : unsafe { stdin_of_the_program() },
     stdout : unsafe { stdout_of_the_program() },
-    stderr : unsafe { stderr_of_the_program() },
-    entropy : unsafe { entropy_of_the_program() }
+    stderr : unsafe { stderr_of_the_program() }
   };
 }
 
