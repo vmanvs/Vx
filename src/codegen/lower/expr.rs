@@ -834,8 +834,11 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
             return Ok((ptr_val, ptr_ty, block));
         }
 
-        // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer.
-        if let Some(elem) = one_value_memref_element(ptr_ty) {
+        // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer. A
+        // reference to a rank-0 tensor has the same type, but its pointee is the memref itself.
+        if let Some(elem) = one_value_memref_element(ptr_ty)
+            .filter(|elem| elem.is_mem_ref() || !inner_ty.is_mem_ref())
+        {
             // A slot of a reference variable holds that reference's memref.
             let inner_ty = if elem.is_mem_ref() { elem } else { inner_ty };
             let load_op = OperationBuilder::new("memref.load", gen.loc())
@@ -2679,7 +2682,7 @@ fn lower_tasks_block_with_exits<'c>(
                             .result(0)?
                             .into();
                         let ty = gen.current_return_type.expect("a slot");
-                        Some(tensor_from_field(gen, &exit_b, loaded, stored, ty)?.0)
+                        Some(tensor_from_field(gen, &exit_b, loaded, stored, ty, false)?.0)
                     }
                     None => None,
                 };
@@ -2814,10 +2817,21 @@ fn lower_task_region<'c>(
     let mut body = region.append_block(melior::ir::Block::new(&[]));
     let mut reached_end = true;
     let task = kind == syntax::TaskBlockKind::Spawn;
-    let task_value = match &this.value_ty {
+    let mut task_value = match &this.value_ty {
         Some(ty) if task && wants_value && value_slot.is_none() => Some(gen.lower_type(ty)?),
         _ => None,
     };
+    // A reference to a tensor is a cell that holds the tensor's descriptor. A cell on the task's
+    // stack is gone once the task ends, so the task gives the descriptor, as a function does, and
+    // the code after the `spawn` puts it in a cell of its own.
+    let reference_cell = task_value.filter(|_| {
+        this.value_ty
+            .as_ref()
+            .is_some_and(|ty| crate::codegen::flat::borrowed_tensor_memref(ty).is_some())
+    });
+    if let Some(cell_ty) = reference_cell {
+        task_value = Some(gen.reference_result_ty(cell_ty));
+    }
     if task {
         gen.task_bodies.push(task_body(this, gen, None, task_value));
     }
@@ -2857,6 +2871,9 @@ fn lower_task_region<'c>(
             }
             if let Some(slot) = value_slot {
                 store_to_value_slot(gen, body, val, ty, slot)?;
+            } else if let (Some(_), Some(desc_ty)) = (reference_cell, task_value) {
+                result_types.push(desc_ty);
+                yielded.push(tensor_descriptor(gen, &body, val, ty, desc_ty)?);
             } else if wants_value {
                 result_types.push(ty);
                 yielded.push(val);
@@ -2907,6 +2924,12 @@ fn lower_task_region<'c>(
             .add_results(&result_types)
             .build()?,
     );
+    if let (Some(cell_ty), Some(&desc_ty)) = (reference_cell, result_types.first()) {
+        // The only use of the task's value, so the lowering makes the cell before the task, and
+        // the task stores into it.
+        let cell = tensor_in_a_slot(gen, &block, spawn.result(0)?.into(), desc_ty, cell_ty)?;
+        return Ok((cell, cell_ty, block));
+    }
     if let Some(&ty) = result_types.first() {
         return Ok((spawn.result(0)?.into(), ty, block));
     }
@@ -2979,9 +3002,17 @@ fn lower_failing_tasks_block<'c>(
         .append_block(melior::ir::Block::new(&[(ty, gen.loc())]));
     gen.tasks_leaves
         .push((&*after as *const _, fails_as.clone()));
+    // A check of the block again, before this code generator, moves a value that nothing uses
+    // into the last statement, with no `;`. It is still the value of the block.
+    let (stmts, ret) = match (this.ret.as_deref(), this.stmts.split_last()) {
+        (None, Some((Statement::ExprStmt(last), rest))) if !last.has_semi => {
+            (rest, Some(&last.expr))
+        }
+        (ret, _) => (&this.stmts[..], ret),
+    };
     let mut current_block = block;
     let mut reached_end = true;
-    for stmt in &this.stmts {
+    for stmt in stmts {
         match gen.generate_statement(stmt, current_block)? {
             Some(b) => current_block = b,
             None => {
@@ -2990,7 +3021,7 @@ fn lower_failing_tasks_block<'c>(
             }
         }
     }
-    if let (true, Some(ret_expr)) = (reached_end, &this.ret) {
+    if let (true, Some(ret_expr)) = (reached_end, ret) {
         let waiting = std::mem::take(&mut gen.queued_drops);
         let (val, _, cur) = gen.generate_expr(ret_expr, current_block)?;
         gen.queued_drops.extend(waiting);
@@ -3107,8 +3138,9 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
                             .unwrap();
                         let load_ref = block.append_operation(load_op);
                         let loaded = load_ref.result(0)?.into();
+                        let takes = closure_moves_field(base_name.as_str(), &sub_ty);
                         let (val, val_ty) =
-                            tensor_from_field(gen, &block, loaded, stored_ty, field_ty)?;
+                            tensor_from_field(gen, &block, loaded, stored_ty, field_ty, takes)?;
                         return Ok((val, val_ty, block));
                     } else {
                         let pos_attr = melior::ir::attribute::DenseI64ArrayAttribute::new(
@@ -3129,7 +3161,7 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
                         let ext_ref = block.append_operation(ext_op);
                         let extracted = ext_ref.result(0)?.into();
                         let (val, val_ty) =
-                            tensor_from_field(gen, &block, extracted, stored_ty, field_ty)?;
+                            tensor_from_field(gen, &block, extracted, stored_ty, field_ty, false)?;
                         return Ok((val, val_ty, block));
                     }
                 }
@@ -3663,6 +3695,23 @@ fn retype_tensor_reference<'c>(
     let mut src_ty = from;
     let desc = load_tensor_slot(gen, block, val, &mut src_ty)?;
     tensor_in_a_slot(gen, block, desc, src_ty, to)
+}
+
+/// The descriptor of type `to` of the tensor that `val` names: the descriptor that it holds when
+/// it is a cell, else `val` itself.
+fn tensor_descriptor<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    val: Value<'c, 'c>,
+    from: Type<'c>,
+    to: Type<'c>,
+) -> Result<Value<'c, 'c>, LowerError> {
+    let mut ty = from;
+    let desc = load_tensor_slot(gen, block, val, &mut ty)?;
+    if ty == to {
+        return Ok(desc);
+    }
+    super::cast_memref(gen, block, desc, ty, to)
 }
 
 /// A new slot of type `to`, `memref<memref<B>>`, that holds the tensor `desc` of type `src_ty`.
@@ -7135,17 +7184,33 @@ pub(crate) fn memref_of<'c>(
     desc: Value<'c, 'c>,
     memref: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
+    memref_of_taken(gen, block, desc, memref, false)
+}
+
+/// `memref_of`. With `takes`, the function takes the tensor out of a closure and owns it.
+fn memref_of_taken<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    desc: Value<'c, 'c>,
+    memref: Type<'c>,
+    takes: bool,
+) -> Result<Value<'c, 'c>, LowerError> {
     let space = memref_space(memref);
     let mut val = desc;
     if space != 0 {
         let rank = buffer_rank(memref).ok_or_else(|| LowerError::from(memref.to_string()))?;
         val = recast_descriptor(gen, block, desc, rank, 0, space)?;
     }
-    let cast = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
+    let mut cast = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
         .add_operands(&[val])
-        .add_results(&[memref])
-        .build()?;
-    Ok(block.append_operation(cast).result(0)?.into())
+        .add_results(&[memref]);
+    if takes {
+        cast = cast.add_attributes(&[(
+            Identifier::new(gen.context, "vx.closure_takes"),
+            Attribute::unit(gen.context),
+        )]);
+    }
+    Ok(block.append_operation(cast.build()?).result(0)?.into())
 }
 
 /// The rank of `ty` when it is a buffer, `memref<4x?xf32>`, which a slot keeps as its
@@ -7154,13 +7219,15 @@ pub(crate) fn buffer_rank(ty: Type) -> Option<usize> {
     MemRefType::try_from(ty).ok().map(|memref| memref.rank())
 }
 
-/// A struct field read back: a tensor's descriptor becomes the memref again.
+/// A struct field read back: a tensor's descriptor becomes the memref again. With `takes`, the
+/// function takes the tensor out of a closure (see `closure_moves_field`).
 fn tensor_from_field<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: &melior::ir::BlockRef<'c, 'c>,
     val: Value<'c, 'c>,
     stored_ty: Type<'c>,
     field_ty: Type<'c>,
+    takes: bool,
 ) -> Result<(Value<'c, 'c>, Type<'c>), LowerError> {
     if stored_ty == field_ty {
         return Ok((val, field_ty));
@@ -7169,7 +7236,17 @@ fn tensor_from_field<'c>(
     // cell that a reference is.
     let mut tensor_ty = field_ty;
     load_tensor_slot_ty(&mut tensor_ty);
-    Ok((memref_of(gen, block, val, tensor_ty)?, tensor_ty))
+    Ok((
+        memref_of_taken(gen, block, val, tensor_ty, takes)?,
+        tensor_ty,
+    ))
+}
+
+/// Whether the field `member : field_ty` of the struct `struct_name` is a tensor that a
+/// closure's body moves. The closure holds such a tensor itself, not a reference to it, and the
+/// call of the closure takes it.
+fn closure_moves_field(struct_name: &str, field_ty: &syntax::Type) -> bool {
+    struct_name.starts_with("Closure_") && matches!(field_ty, syntax::Type::Tensor(..))
 }
 
 /// The memref type `ty` with no `strided<..>` layout: the type of a new buffer of the same
