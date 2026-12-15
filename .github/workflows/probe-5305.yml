@@ -1,0 +1,68 @@
+name: Throwaway - probes for 5305 at 7c23ce4c and on main fba785e9
+
+on:
+  push:
+    branches: [ 'probe/consteval-timing' ]
+
+jobs:
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  probes:
+    name: Probes, PR then main
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Keep the probes and the script
+        run: |
+          cp -r probes-5305 /tmp/probes
+          cat > /tmp/run_probes.sh <<'SH'
+          set +e
+          cd /tmp/probes
+          V=$GITHUB_WORKSPACE/target/release/vxc
+          for f in *.vx; do
+            echo "=== $f"
+            $V $f 2>&1 | head -20
+            echo "exit: ${PIPESTATUS[0]}"
+          done
+          for f in index_past_a_range.vx index_past_one_range.vx; do
+            for flags in "-O2" "-fbounds-checks" "-fbounds-checks -O2"; do
+              echo "=== $f $flags"
+              $V $f $flags 2>&1 | head -10
+              echo "exit: ${PIPESTATUS[0]}"
+            done
+          done
+          SH
+      - name: Build the PR
+        run: |
+          git log -1 --format="%h %s"
+          cargo build --release --bin vxc
+          cargo build --release -p vx_std_core
+      - name: Probes on the PR
+        run: bash /tmp/run_probes.sh
+      - name: Build main at fba785e9
+        run: |
+          git fetch --depth 1 https://github.com/vx-lang/Vx.git fba785e94504f592db473bc2dd6bad3117af7089
+          git checkout -f FETCH_HEAD
+          git log -1 --format="%h %s"
+          cargo build --release --bin vxc
+          cargo build --release -p vx_std_core
+      - name: Probes on main
+        run: bash /tmp/run_probes.sh

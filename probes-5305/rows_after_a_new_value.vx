@@ -1,0 +1,20 @@
+// `wide` held a broadcast, then gets a tensor of its own. Two different rows are then separate.
+fn column() -> Tensor<f32, [3, 1]> {
+  return Tensor<f32, [3, 1]>::fill(1.0);
+}
+
+fn rows_after_a_new_value() -> f32 {
+  let mut col = column();
+  let mut wide = col.broadcast([3, 4]);
+  let x = wide[0][0];
+  wide = Tensor<f32, [3, 4]>::fill(7.0);
+  let r1 = &wide[0];
+  let r2 = &mut wide[1];
+  r2[0] = 1.0;
+  return x + r1[0] + r2[0];
+}
+
+fn main() -> i32 {
+  println!("{}", rows_after_a_new_value());
+  return 0;
+}

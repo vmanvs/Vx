@@ -1,0 +1,18 @@
+// `wide` gets a tensor of its own, then a broadcast again in the same block. The write must get E4019.
+fn column() -> Tensor<f32, [3, 1]> {
+  return Tensor<f32, [3, 1]>::fill(1.0);
+}
+
+fn broadcast_again_same_scope() -> f32 {
+  let mut col = column();
+  let mut wide = col.broadcast([3, 4]);
+  wide = Tensor<f32, [3, 4]>::fill(7.0);
+  wide = col.broadcast([3, 4]);
+  wide[0][0] = 5.0;
+  return wide[2][3];
+}
+
+fn main() -> i32 {
+  println!("{}", broadcast_again_same_scope());
+  return 0;
+}
