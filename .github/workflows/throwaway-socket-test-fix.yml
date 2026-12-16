@@ -22,7 +22,8 @@ jobs:
           components: rustfmt
 
       - name: Format
-        run: cargo fmt --check && echo "RESULT fmt: PASS"
+        run: |
+          cargo fmt --check && echo "RESULT fmt: PASS"
 
       - name: The io tests with the fix
         run: cargo test --lib ffi::io 2>&1 | tail -5
