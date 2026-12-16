@@ -4,11 +4,17 @@
 
 // Fusion can join the two fills and the division into one loop, where the first fill was. That is
 // above the checks. The loop that divides must come after both checks, also with a read of `%a[0]`
-// between the fills and the division.
+// between the fills and the division. The fills must stay before the loop of the check, which
+// reads `%a` and `%b`.
 // CHECK-LABEL: func.func @divide_after_a_read
 // CHECK-NOT: arith.divsi
-// CHECK: cf.assert %{{.*}}, "attempt to divide by zero"
+// CHECK: affine.store %arg0, %{{.*}} : memref<64xi32>
 // CHECK-NOT: arith.divsi
+// CHECK: affine.store %{{.*}} : memref<64xi32>
+// CHECK-NOT: arith.divsi
+// CHECK: scf.for
+// CHECK-NOT: arith.divsi
+// CHECK: cf.assert %{{.*}}, "attempt to divide by zero"
 // CHECK: cf.assert %{{.*}}, "attempt to divide with overflow"
 // CHECK: arith.divsi
 func.func @divide_after_a_read(%zero: i32) -> i32 {
@@ -35,8 +41,13 @@ func.func @divide_after_a_read(%zero: i32) -> i32 {
 
 // CHECK-LABEL: func.func @divide_after_fills
 // CHECK-NOT: arith.divsi
-// CHECK: cf.assert %{{.*}}, "attempt to divide by zero"
+// CHECK: affine.store %arg0, %{{.*}} : memref<64xi32>
 // CHECK-NOT: arith.divsi
+// CHECK: affine.store %{{.*}} : memref<64xi32>
+// CHECK-NOT: arith.divsi
+// CHECK: scf.for
+// CHECK-NOT: arith.divsi
+// CHECK: cf.assert %{{.*}}, "attempt to divide by zero"
 // CHECK: cf.assert %{{.*}}, "attempt to divide with overflow"
 // CHECK: arith.divsi
 func.func @divide_after_fills(%zero: i32) -> i32 {

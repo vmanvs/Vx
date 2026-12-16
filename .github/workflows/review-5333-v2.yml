@@ -1,4 +1,4 @@
-name: Throwaway - 5333 review changes, one break for each check
+name: Throwaway - 5333 fill checks, with the change and two breaks
 
 on:
   push:
@@ -63,7 +63,7 @@ jobs:
           vxc $M -x mlir --action emit-mlir -X mlir=--pass-pipeline="$PIPE" > out.mlir 2>&1
           echo "--- order of checks and loops"
           grep -nE 'func.func|cf.assert|arith.divsi|arith.mulf|affine.for|scf.for|memref<i8>' out.mlir
-          if FileCheck $M --implicit-check-not="memref<i8>" < out.mlir --dump-input=never 2> fc.txt; then echo "RESULT $label mlr: PASS"; else echo "RESULT $label mlr: FAIL"; head -12 fc.txt; fi
+          if FileCheck $M --implicit-check-not="memref<i8>" < out.mlir --dump-input=never 2> fc.txt; then echo "RESULT $label mlr: PASS"; else echo "RESULT $label mlr: FAIL"; grep -A1 "error:" fc.txt; fi
           EOS
 
       - name: Build vxc and the runtime with the change
@@ -87,38 +87,13 @@ jobs:
           cargo build --release --bin vxc
           bash run_checks.sh break1 program
 
-      - name: "Break 2: no token for the overflow assert"
+      - name: "Break 6: the fills move below the checks"
         if: always()
         run: |
           git checkout $F
-          sed -i 's/^      for (Operation \*check : checks) {$/&\n        if (auto a = dyn_cast<cf::AssertOp>(check); a \&\& a.getMsg().contains("overflow")) continue;/' $F
+          sed -i 's/^    removeTokens(tokens);$/&\n    { auto top = llvm::to_vector(func.getBody().front().getOps<affine::AffineForOp>()); if (top.size() >= 3) { top[0]->moveBefore(top.back()); top[1]->moveBefore(top.back()); } }/' $F
           git diff $F | grep '^[-+] '
           cargo build --release --bin vxc
-          bash run_checks.sh break2 mlr
-
-      - name: "Break 3: no token for the zero assert"
-        if: always()
-        run: |
-          git checkout $F
-          sed -i 's/^      for (Operation \*check : checks) {$/&\n        if (auto a = dyn_cast<cf::AssertOp>(check); a \&\& a.getMsg().contains("zero")) continue;/' $F
-          git diff $F | grep '^[-+] '
-          cargo build --release --bin vxc
-          bash run_checks.sh break3 mlr
-
-      - name: "Break 4: the tokens stay"
-        if: always()
-        run: |
-          git checkout $F
-          sed -i 's/^    removeTokens(tokens);$/    \/\/ removeTokens(tokens);/' $F
-          git diff $F | grep '^[-+] '
-          cargo build --release --bin vxc
-          bash run_checks.sh break4 mlr
-
-      - name: "Break 5: the removal of a token deletes its loop"
-        if: always()
-        run: |
-          git checkout $F
-          sed -i 's/^        user->erase();$/        if (isa<affine::AffineLoadOp>(user)) { user->getParentOfType<affine::AffineForOp>()->erase(); continue; }\n&/' $F
-          git diff $F | grep '^[-+] '
-          cargo build --release --bin vxc
-          bash run_checks.sh break5 mlr
+          bash run_checks.sh break6 mlr
+          echo "--- divide_after_fills, with break 6"
+          sed -n '/func.func @divide_after_fills/,/return/p' out.mlir
