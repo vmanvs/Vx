@@ -65,7 +65,6 @@ impl<'a> Parser<'a> {
                 rhs,
                 span,
                 operand_ty: None,
-                in_place: false,
             }))
         } else {
             let mut has_semicolon = true;
