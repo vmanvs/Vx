@@ -1,4 +1,4 @@
-name: Throwaway - 5333 fill checks, with the change and two breaks
+name: Throwaway - 5333 fill checks with their own prefix, one break for each
 
 on:
   push:
@@ -64,6 +64,7 @@ jobs:
           echo "--- order of checks and loops"
           grep -nE 'func.func|cf.assert|arith.divsi|arith.mulf|affine.for|scf.for|memref<i8>' out.mlir
           if FileCheck $M --implicit-check-not="memref<i8>" < out.mlir --dump-input=never 2> fc.txt; then echo "RESULT $label mlr: PASS"; else echo "RESULT $label mlr: FAIL"; grep -A1 "error:" fc.txt; fi
+          if FileCheck $M --check-prefix=FILLS < out.mlir --dump-input=never 2> fc.txt; then echo "RESULT $label fills: PASS"; else echo "RESULT $label fills: FAIL"; grep -A1 "error:" fc.txt; fi
           EOS
 
       - name: Build vxc and the runtime with the change
@@ -95,5 +96,19 @@ jobs:
           git diff $F | grep '^[-+] '
           cargo build --release --bin vxc
           bash run_checks.sh break6 mlr
-          echo "--- divide_after_fills, with break 6"
-          sed -n '/func.func @divide_after_fills/,/return/p' out.mlir
+      - name: "Break 7: the first fill is gone"
+        if: always()
+        run: |
+          git checkout $F
+          sed -i 's/^    removeTokens(tokens);$/&\n    { auto top = llvm::to_vector(func.getBody().front().getOps<affine::AffineForOp>()); if (top.size() >= 3) { top[0]->erase(); } }/' $F
+          git diff $F | grep '^[-+] '
+          cargo build --release --bin vxc
+          bash run_checks.sh break7 mlr
+      - name: "Break 8: the second fill is gone"
+        if: always()
+        run: |
+          git checkout $F
+          sed -i 's/^    removeTokens(tokens);$/&\n    { auto top = llvm::to_vector(func.getBody().front().getOps<affine::AffineForOp>()); if (top.size() >= 3) { top[1]->erase(); } }/' $F
+          git diff $F | grep '^[-+] '
+          cargo build --release --bin vxc
+          bash run_checks.sh break8 mlr
