@@ -11,7 +11,7 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="after the panic"
 // RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not="after the panic"
 // CHECK: panic: the parse should have worked
-// CHECK-NEXT: {{^}}  at {{.*}}core_result_expect_on_err.vx:20{{$}}
+// CHECK-NEXT: {{^}}  at {{.*}}core_result_expect_on_err.vx:19{{$}}
 import core::result;
 
 fn main() -> i32 {
