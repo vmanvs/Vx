@@ -1,0 +1,35 @@
+// The P1 shape, passed to a method that stores it in its receiver.
+//
+// RUST: E0506
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+struct H {
+  p : &i64,
+}
+
+impl H {
+  fn set(self : &mut Self, x : &i64) -> void {
+    self.p = x;
+  }
+}
+
+fn get_p(q : R) -> &i64 {
+  return q.p;
+}
+
+fn main() -> i32 {
+  let mut x = 3i64;
+  let z = 0i64;
+  let mut h = H {
+    p : &z
+  };
+  h.set(get_p(R {
+    p : &x, n : 1i64
+  }));
+  x = 5i64;
+  println!("{}", *h.p);
+  return 0;
+}

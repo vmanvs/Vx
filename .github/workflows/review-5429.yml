@@ -1,4 +1,4 @@
-name: Throwaway - 5429 borrow checker probes
+name: Throwaway - 5429 borrow checker probes and merges
 
 on:
   push:
@@ -22,13 +22,13 @@ jobs:
           restore: 'false'
 
   probe:
-    name: Probes with the vxc of ${{ matrix.side }}
+    name: ${{ matrix.side }}
     needs: llvm
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
-        side: [ pr, main ]
+        side: [ pr, main, m5370, m5421, m5413, m5395 ]
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
@@ -39,7 +39,20 @@ jobs:
         run: |
           git fetch --depth=1 https://github.com/vx-lang/Vx 824b1325e9044fe6bbce503eb6a0285961774930
           git checkout FETCH_HEAD -- src
-          git status --short | head -20
+
+      - name: Merge 5429 with the other PR
+        if: startsWith(matrix.side, 'm5')
+        run: |
+          side=${{ matrix.side }}
+          n=${side#m}
+          cp -r ci-checks/b5429 "$RUNNER_TEMP/b5429"
+          git fetch --depth=500 https://github.com/vx-lang/Vx +refs/pull/5429/head:refs/x/a +refs/pull/$n/head:refs/x/b
+          git log -1 --format="5429 at %h" refs/x/a
+          git log -1 --format="$n at %h %s" refs/x/b
+          T=$(git merge-tree --write-tree refs/x/a refs/x/b)
+          git read-tree -u --reset "$T"
+          mkdir -p ci-checks
+          cp -r "$RUNNER_TEMP/b5429" ci-checks/
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -53,12 +66,17 @@ jobs:
           key: ${{ needs.llvm.outputs.key }}
 
       - name: Build vxc
-        run: |
-          git log -1 --format="%h %s"
-          cargo build --release --bin vxc
+        run: cargo build --release --bin vxc
 
       - name: Run the probe pairs
-        run: python3 ci-checks/b5429/run_pairs.py ci-checks/b5429/pairs target/release/vxc ${{ matrix.side }}
+        run: |
+          python3 ci-checks/b5429/run_pairs.py ci-checks/b5429/pairs target/release/vxc ${{ matrix.side }}
+          python3 ci-checks/b5429/run_pairs.py ci-checks/b5429/pairs2 target/release/vxc ${{ matrix.side }}
 
-      - name: Time long blocks
-        run: python3 ci-checks/b5429/timing.py target/release/vxc ${{ matrix.side }}
+      - name: Check the pairs of the repository
+        if: startsWith(matrix.side, 'm5')
+        run: set -o pipefail; python3 scripts/tools/borrow_check_vs_rust/check_pairs.py tests/borrow_check_vs_rust --vxc target/release/vxc 2>&1 | tail -40
+
+      - name: Run the frontend and borrow tests
+        if: startsWith(matrix.side, 'm5')
+        run: set -o pipefail; cargo test --release --test integration_test -- test_frontend_ borrow_test 2>&1 | tail -80

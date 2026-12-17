@@ -1,0 +1,24 @@
+// `q.p` points at `q.n`. The program calls `q.set(q.p)`, so `set` gets `&mut q` and `&q.n`.
+//
+// RUST: E0502
+struct Q {
+  p : &i64,
+  n : i64,
+}
+
+impl Q {
+  fn set(self : &mut Self, x : &i64) -> void {
+    self.n = *x + 1i64;
+  }
+}
+
+fn main() -> i32 {
+  let z = 0i64;
+  let mut q = Q {
+    p : &z, n : 1i64
+  };
+  q.p = &q.n;
+  q.set(q.p);
+  println!("{}", q.n);
+  return 0;
+}

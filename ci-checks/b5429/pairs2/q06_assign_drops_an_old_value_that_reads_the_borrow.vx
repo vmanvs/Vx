@@ -1,0 +1,27 @@
+// `p` holds `&x`, and its `drop` reads it. `p = ..` drops the old `Printer`, so the borrow is
+// still in use when `x` changes, although `p` gets a new value before the next read.
+//
+// RUST: E0506
+struct Printer {
+  r : &i64,
+}
+
+impl Drop for Printer {
+  fn drop(self : &mut Printer) -> void {
+    println!("{}", *self.r);
+  }
+}
+
+fn main() -> i32 {
+  let z = 0i64;
+  let mut x = 1i64;
+  let mut p = Printer {
+    r : &x
+  };
+  x = 7i64;
+  p = Printer {
+    r : &z
+  };
+  println!("{}", *p.r);
+  return 0;
+}

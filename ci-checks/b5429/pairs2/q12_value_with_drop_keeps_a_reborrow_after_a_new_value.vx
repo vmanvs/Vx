@@ -1,0 +1,26 @@
+// `p` holds `&*m`, a borrow of `x`, and its `drop` reads it at the end of the block. The program
+// gives `m` a new reference and then assigns `x`.
+//
+// RUST: E0506
+struct Printer {
+  r : &i64,
+}
+
+impl Drop for Printer {
+  fn drop(self : &mut Printer) -> void {
+    println!("{}", *self.r);
+  }
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let mut m = &mut x;
+  let p = Printer {
+    r : &*m
+  };
+  m = &mut y;
+  x = 7i64;
+  *m = 3i64;
+  return 0;
+}
