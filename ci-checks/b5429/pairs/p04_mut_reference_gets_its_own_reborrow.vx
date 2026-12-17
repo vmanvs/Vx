@@ -1,0 +1,14 @@
+// `s` is `&mut *m`. The program gives `m` the value `s`, and then writes through both.
+//
+// RUST: E0499 or E0503 or E0382
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut m = &mut x;
+  let s = &mut *m;
+  m = s;
+  *m = 2i64;
+  *s = 3i64;
+  *m = 4i64;
+  println!("{}", x);
+  return 0;
+}

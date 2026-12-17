@@ -1,0 +1,21 @@
+// `r` borrows `x`. The program assigns `x`. A later loop gives `r` a new reference, but the
+// loop may run zero times, so the read after it can read the old one.
+//
+// RUST: E0506
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let y = 2i64;
+  let mut r = &x;
+  x = 5i64;
+  let mut i = 0i64;
+  while i < k {
+    r = &y;
+    i = i + 1i64;
+  }
+  return *r;
+}
+
+fn main() -> i32 {
+  println!("{}", f(0i64));
+  return 0;
+}

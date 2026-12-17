@@ -181,6 +181,37 @@ pub(crate) struct BlockUses {
     pub(crate) bare_block: Vec<bool>,
 }
 
+/// The first statement in a range of a block that names a variable.
+#[derive(PartialEq, Eq)]
+enum NextUse {
+    Read,
+    /// The statement at this index gives the variable a new value without reading it.
+    NewValue(usize),
+    Neither,
+}
+
+impl BlockUses {
+    fn next_use(&self, name: &str, range: std::ops::Range<usize>) -> NextUse {
+        for i in range {
+            if self.reads[i].contains(name) {
+                return NextUse::Read;
+            }
+            if self.assigns[i].as_deref() == Some(name) {
+                return NextUse::NewValue(i);
+            }
+        }
+        NextUse::Neither
+    }
+
+    /// Whether a statement in `range` can `break` or `continue`, and so skip the statements
+    /// after it.
+    fn jumps_in(&self, range: std::ops::RangeInclusive<usize>) -> bool {
+        range
+            .into_iter()
+            .any(|i| self.breaks[i] || self.continues[i])
+    }
+}
+
 /// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
 /// moved marks, joined over every such statement.
 #[derive(Default, Clone)]
@@ -309,10 +340,12 @@ impl BorrowCx {
     /// Whether `name` is still used after the statement being checked. The NLL predicate the
     /// dead-borrow sweep turns on.
     ///
-    /// The blocks are searched from the innermost out. A block that names `name` in a later
-    /// statement answers yes. A block that declares `name` ends the search, since no block
-    /// around it can see that variable. A loop body that names a variable from outside it
-    /// answers yes too, because its next pass names it again.
+    /// The blocks are searched from the innermost out. A block that reads `name` in a later
+    /// statement answers yes. A later statement that gives `name` a new value first answers no,
+    /// unless a `break` or a `continue` can skip it. A block that declares `name` ends the
+    /// search, since no block around it can see that variable. A loop body that reads a
+    /// variable from outside it before giving it a new value answers yes too, because its next
+    /// pass reads it again.
     pub(crate) fn is_variable_used_after(&self, name: &str) -> bool {
         self.variable_used_after_in(name, self.block_count())
     }
@@ -353,10 +386,7 @@ impl BorrowCx {
             .zip(&self.current_stmt_idx);
         for (block, &current_idx) in blocks.rev() {
             let declared_from = block.declared_from.get(name).copied();
-            if declared_from.is_some_and(|from| current_idx >= from) {
-                return block.last_use.get(name).is_some_and(|&u| u > current_idx);
-            }
-            if let Some(limit) = declared_from {
+            if let Some(limit) = declared_from.filter(|&from| current_idx < from) {
                 let limit = limit.min(block.reads.len());
                 let from = (current_idx + 1).min(limit);
                 if block.reads[from..limit].iter().any(|r| r.contains(name)) {
@@ -370,11 +400,44 @@ impl BorrowCx {
                 }
                 continue;
             }
-            let last_use = block.last_use.get(name);
-            if last_use.is_some_and(|&u| u > current_idx) {
-                return true;
+            let declares = declared_from.is_some();
+            if block.reads.is_empty() {
+                // A block with no statements, such as the head of an `if` or a `match`.
+                let last_use = block.last_use.get(name);
+                if last_use.is_some_and(|&u| u > current_idx) {
+                    return true;
+                }
+                if declares {
+                    return false;
+                }
+                if block.is_loop && last_use.is_some() {
+                    return true;
+                }
+                continue;
             }
-            if block.is_loop && last_use.is_some() {
+            let end = block.reads.len();
+            match block.next_use(name, (current_idx + 1).min(end)..end) {
+                NextUse::Read => return true,
+                // The old value is dead, unless this statement still reads it or a `break` or a
+                // `continue` can skip the new one.
+                NextUse::NewValue(j) => {
+                    return block
+                        .reads
+                        .get(current_idx)
+                        .is_some_and(|r| r.contains(name))
+                        || (!declares && block.jumps_in(current_idx..=j));
+                }
+                NextUse::Neither => {}
+            }
+            if declares {
+                return false;
+            }
+            // The next pass of the loop reads it before it gets a new value.
+            if block.is_loop
+                && block.last_use.contains_key(name)
+                && (block.header_reads.contains(name)
+                    || block.next_use(name, 0..(current_idx + 1).min(end)) == NextUse::Read)
+            {
                 return true;
             }
         }
@@ -820,6 +883,7 @@ impl BorrowCx {
                         && c.scope_depth == scope_depth
                         && c.is_mut == r.is_mut
                         && c.path == r.path
+                        && c.through_reference == r.through_reference
                 };
                 if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
@@ -1079,9 +1143,7 @@ impl BorrowCx {
                 {
                     return true;
                 }
-                let same = |s: &&BorrowRecord| {
-                    s.borrower_name == r.borrower_name && s.path == r.path && s.is_mut == r.is_mut
-                };
+                let same = |s: &&BorrowRecord| s.same_borrow(r);
                 match stored.iter().position(same) {
                     Some(i) => {
                         stored.swap_remove(i);
@@ -1241,6 +1303,26 @@ impl BorrowCx {
         });
     }
 
+    /// `holder = v` gives the reference `holder` a new value. Each borrow of what it pointed at
+    /// through it, as in `&*holder`, is no longer a borrow of `holder`. The borrower still holds
+    /// its own borrow of that place.
+    pub(crate) fn end_borrows_through(&mut self, holder: &str, remember: bool) {
+        let Some(records) = self.active_borrows.get_mut(holder) else {
+            return;
+        };
+        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(records)
+            .into_iter()
+            .partition(|r| r.through_reference);
+        *records = kept;
+        if records.is_empty() {
+            self.active_borrows.remove(holder);
+        }
+        if remember {
+            self.ended_by_assignment
+                .extend(ended.into_iter().map(|r| (holder.into(), r)));
+        }
+    }
+
     /// Ends the borrows that `holder` took at or below `depth` since `before`, except any borrow
     /// stored into it. A variable of a number type holds no borrow, so in `let x = q[0].a` the
     /// borrow of `q` ends with the read.
@@ -1263,12 +1345,7 @@ impl BorrowCx {
                 if r.borrower_name.as_deref() != Some(holder) || r.scope_depth < depth {
                     return false;
                 }
-                let same = |(sb, sr): &(Symbol, BorrowRecord)| {
-                    sb == base
-                        && sr.borrower_name == r.borrower_name
-                        && sr.path == r.path
-                        && sr.is_mut == r.is_mut
-                };
+                let same = |(sb, sr): &(Symbol, BorrowRecord)| sb == base && sr.same_borrow(r);
                 match stored.iter().position(same) {
                     Some(i) => {
                         stored.swap_remove(i);

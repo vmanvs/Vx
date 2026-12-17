@@ -1,0 +1,64 @@
+name: Throwaway - 5429 borrow checker probes
+
+on:
+  push:
+    branches: [ 'probe/consteval-timing' ]
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  probe:
+    name: Probes with the vxc of ${{ matrix.side }}
+    needs: llvm
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [ pr, main ]
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use the compiler code of main for the main side
+        if: matrix.side == 'main'
+        run: |
+          git fetch --depth=1 https://github.com/vx-lang/Vx 824b1325e9044fe6bbce503eb6a0285961774930
+          git checkout FETCH_HEAD -- src
+          git status --short | head -20
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: false
+
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Build vxc
+        run: |
+          git log -1 --format="%h %s"
+          cargo build --release --bin vxc
+
+      - name: Run the probe pairs
+        run: python3 ci-checks/b5429/run_pairs.py ci-checks/b5429/pairs target/release/vxc ${{ matrix.side }}
+
+      - name: Time long blocks
+        run: python3 ci-checks/b5429/timing.py target/release/vxc ${{ matrix.side }}

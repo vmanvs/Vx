@@ -1,0 +1,19 @@
+// `g` pushes `m` to `w` and returns it. The program copies `*g(&mut w, &x)` into a number,
+// assigns `x`, and then uses `w`.
+//
+// RUST: E0506
+import std::vec;
+
+fn g(w : &mut Vec<&i64>, m : &i64) -> &i64 {
+  w.push(m);
+  return m;
+}
+
+fn main() -> i32 {
+  let mut x = 3i64;
+  let mut w = Vec<&i64>::new();
+  let a = *g(&mut w, &x);
+  x = 5i64;
+  println!("{} {}", a, w.len());
+  return 0;
+}
