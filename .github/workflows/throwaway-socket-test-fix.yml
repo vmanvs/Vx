@@ -1,4 +1,4 @@
-name: Throwaway - 5110 socket test fix, with main as the control
+name: Throwaway - 5110 socket test with real waits, with main as the control
 
 on:
   push:
@@ -6,80 +6,59 @@ on:
 
 jobs:
   native:
-    name: Format, tests and two breaks on x86_64
+    name: Format and the full suite on x86_64
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: stdlib/rust_core
-    env:
-      F: src/ffi/io.rs
-      T: ffi::io::tests::a_new_socket_interrupts_the_poll_of_another_worker
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-
-      - name: Format
+      - run: cargo fmt --check && echo "RESULT fmt PASS"
+      - name: No warnings in a build without tests
+        run: RUSTFLAGS="-D warnings" cargo check --lib && echo "RESULT check PASS"
+      - name: Full suite
         run: |
-          cargo fmt --check && echo "RESULT fmt: PASS"
+          set -o pipefail
+          cargo test --lib 2>&1 | tail -15
+          echo "RESULT suite PASS"
 
-      - name: The io tests with the fix
-        run: cargo test --lib ffi::io 2>&1 | tail -5
-
-      - name: Write the probe of eventually
+  breaks:
+    name: Break (${{ matrix.break }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        break: [none, no-interrupt, no-interrupt-and-no-wait-for-a-sleeper, hook-stores-minus-1]
+    defaults:
+      run:
+        working-directory: stdlib/rust_core
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Break the code
+        run: python3 ../../ci/break.py "${{ matrix.break }}" src/ffi/io.rs && git diff
+      - name: Run the socket test 20 times
         run: |
-          cat > ../../probe.rs <<'EOS'
-
-          #[cfg(test)]
-          mod probe_of_eventually {
-              use std::sync::atomic::{AtomicUsize, Ordering};
-              /// The first call gives true and each later call gives false.
-              #[test]
-              fn eventually_gives_a_true_that_it_saw() {
-                  let calls = AtomicUsize::new(0);
-                  assert!(super::tests::eventually_for_the_probe(|| calls.fetch_add(1, Ordering::SeqCst) == 0));
-              }
-          }
-          EOS
-
-      - name: "Probe: eventually, with the fix and on main"
-        run: |
-          set +e
-          for v in fix main; do
-            git checkout $F
-            [ $v = main ] && cp ../../ci/main-io.rs $F
-            sed -i 's/^    fn eventually(what: impl Fn() -> bool) -> bool {$/    pub(super) fn eventually_for_the_probe(what: impl Fn() -> bool) -> bool { eventually(what) }\n&/' $F
-            cat ../../probe.rs >> $F
-            cargo test --lib probe_of_eventually > out.txt 2>&1
-            echo "RESULT probe $v: exit $?"
-            grep -E "^test |panicked|test result" out.txt
+          cargo test --lib --no-run --message-format=json > build.json
+          bin=$(jq -r 'select(.executable != null) | .executable' build.json | head -1)
+          failed=0
+          for i in $(seq 20); do
+            "$bin" --exact ffi::io::tests::a_new_socket_interrupts_the_poll_of_another_worker > out.txt 2>&1 || failed=$((failed + 1))
+            grep -q "1 passed\|1 failed" out.txt || { echo "RESULT the test did not report"; tail -20 out.txt; }
+            grep -A1 panicked out.txt | grep -v panicked >> why.txt || true
           done
-          git checkout $F
-
-      - name: "Break: the middle check fails, with the fix and on main"
-        run: |
-          set +e
-          for v in fix main; do
-            git checkout $F
-            if [ $v = main ]; then
-              cp ../../ci/main-io.rs $F
-              sed -i 's/^                eventually(|| polls(sched, 2)),$/                eventually(|| polls(sched, 3)),/' $F
-            else
-              sed -i 's/^            let on_the_list = eventually(|| polls(sched, 2));$/            let on_the_list = eventually(|| polls(sched, 3));/' $F
-            fi
-            git diff --stat
-            cargo test --lib ffi::io > out.txt 2>&1
-            echo "RESULT break $v: exit $?"
-            grep -E "panicked|aborting|test result|FAILED|failures:|signal" out.txt | head -12
-          done
-          git checkout $F
+          echo "RESULT break ${{ matrix.break }}: $failed of 20 failed"
+          touch why.txt; sort why.txt | uniq -c | sed 's/^/RESULT why: /'
 
   riscv:
     name: Repeat on riscv64 (${{ matrix.code }} ${{ matrix.copy }})
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -95,9 +74,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use the io.rs of main
+      - name: Use the code of main
         if: matrix.code == 'main'
-        run: cp ../../ci/main-io.rs src/ffi/io.rs
+        run: cp ../../ci/main-io.rs src/ffi/io.rs && cp ../../ci/main-sched.rs src/ffi/sched.rs
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -133,10 +112,10 @@ jobs:
           bin=$(jq -r 'select(.executable != null) | .executable' build.json | head -1)
           echo "BIN=$bin" >> "$GITHUB_ENV"
 
-      # The full suite, again and again, for 50 minutes.
+      # The full suite, again and again, for 25 minutes.
       - name: Repeat
         run: |
-          end=$((SECONDS + 3000)); runs=0; this_test=0; other=0
+          end=$((SECONDS + 1500)); runs=0; this_test=0; other=0
           while [ $SECONDS -lt $end ]; do
             runs=$((runs + 1))
             status=0
@@ -150,6 +129,8 @@ jobs:
                 echo "===== run $runs: exit $status, another failure"
               fi
               grep -E 'panicked|FAILED|aborting' run.log | head -8
+              { grep -oE "^test .* FAILED" run.log || grep -oE "thread '[^']*'.* panicked" run.log | sed 's/ ([0-9]*)//' | head -1 || true; } >> failed.txt
             fi
           done
           echo "RESULT ${{ matrix.code }} ${{ matrix.copy }}: runs=$runs socket_test_failures=$this_test other_failures=$other"
+          touch failed.txt; sort failed.txt | uniq -c | sed 's/^/RESULT by test: /'
