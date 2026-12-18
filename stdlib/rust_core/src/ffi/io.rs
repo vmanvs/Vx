@@ -513,6 +513,10 @@ pub(crate) struct Poller {
     /// The number of sockets of the last poll that waits. A test waits on this word.
     #[cfg(test)]
     sockets_of_last_wait: AtomicI64,
+    /// Goes up each time a poll of this list waits, or a worker of its scheduler goes to sleep. A
+    /// test waits on it. Each poller has its own count, so that a test does not slow another test.
+    #[cfg(test)]
+    changes: AtomicI64,
 }
 
 static POLLER: OnceLock<&'static Poller> = OnceLock::new();
@@ -538,6 +542,8 @@ impl Poller {
             wake_write: pipe[1],
             #[cfg(test)]
             sockets_of_last_wait: AtomicI64::new(-1),
+            #[cfg(test)]
+            changes: AtomicI64::new(0),
         }))
     }
 
@@ -568,6 +574,12 @@ impl Poller {
         if self.is_polling() {
             self.interrupt();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_a_change(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        unsafe { wait::vx_wake_all(self.changes.as_ptr()) };
     }
 
     /// Makes the poll that runs now, or the next one, return.
@@ -618,7 +630,7 @@ impl Poller {
         if timeout != 0 {
             self.sockets_of_last_wait
                 .store(words.len() as i64, Ordering::SeqCst);
-            sched::note_a_change();
+            self.note_a_change();
         }
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } <= 0 {
             return Vec::new();
@@ -2384,18 +2396,18 @@ mod tests {
     }
 
     /// Waits until `what` is true, for at most 5 seconds. Gives whether it was. It reads `what`
-    /// again each time a poll waits or a worker goes to sleep.
-    fn until_a_change_makes(what: impl Fn() -> bool) -> bool {
+    /// again each time a poll of `poller` waits or a worker of its scheduler goes to sleep.
+    fn until_a_change_makes(poller: &Poller, what: impl Fn() -> bool) -> bool {
         let deadline = crate::ffi::wait::vx_clock_ns() + 5_000_000_000;
         loop {
-            let seen = crate::ffi::sched::CHANGES.load(Ordering::SeqCst);
+            let seen = poller.changes.load(Ordering::SeqCst);
             if what() {
                 return true;
             }
             if crate::ffi::wait::vx_clock_ns() >= deadline {
                 return false;
             }
-            let word = crate::ffi::sched::CHANGES.as_ptr();
+            let word = poller.changes.as_ptr();
             unsafe { crate::ffi::wait::vx_wait_while_until(word, seen, deadline, 0) };
         }
     }
@@ -2543,7 +2555,7 @@ mod tests {
             vx_task_start(group, wait_for_a_byte, env_with(&first as *const Waiter));
             // The other worker must sleep, so that the push of the second task wakes it, and does
             // not interrupt the poll.
-            let polling = until_a_change_makes(|| {
+            let polling = until_a_change_makes(poller, || {
                 poller.sockets_of_last_wait.load(Ordering::SeqCst) == 1 && sched.sleepers() == 1
             });
             vx_task_start(group, wait_for_a_byte, env_with(&second as *const Waiter));

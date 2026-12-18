@@ -1,4 +1,4 @@
-name: Throwaway - 5110 socket test with real waits, with main as the control
+name: Throwaway - 5110 socket test with real waits, hook versions compared
 
 on:
   push:
@@ -62,8 +62,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        code: [fix, main]
-        copy: [1, 2, 3]
+        code: [nohook, hook, scoped]
+        copy: [1, 2]
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
       VX_QEMU_RELEASE: 10.2.1
@@ -74,9 +74,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use the code of main
-        if: matrix.code == 'main'
-        run: cp ../../ci/main-io.rs src/ffi/io.rs && cp ../../ci/main-sched.rs src/ffi/sched.rs
+      - name: Use one version and print the sleeps of the worker
+        run: |
+          cp ../../ci/variants/${{ matrix.code }}/*.rs src/ffi/
+          python3 ../../ci/print_switches.py src/ffi/io.rs
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -112,25 +113,6 @@ jobs:
           bin=$(jq -r 'select(.executable != null) | .executable' build.json | head -1)
           echo "BIN=$bin" >> "$GITHUB_ENV"
 
-      # The full suite, again and again, for 25 minutes.
-      - name: Repeat
+      - name: Repeat the full suite, then only the two socket tests
         run: |
-          end=$((SECONDS + 1500)); runs=0; this_test=0; other=0
-          while [ $SECONDS -lt $end ]; do
-            runs=$((runs + 1))
-            status=0
-            timeout 600 "$HOME/qemu/bin/qemu-riscv64" -L /usr/riscv64-linux-gnu "$BIN" > run.log 2>&1 || status=$?
-            if [ $status -ne 0 ]; then
-              if grep -qE "tests::$T. panicked|$T \.\.\. FAILED" run.log; then
-                this_test=$((this_test + 1))
-                echo "===== run $runs: exit $status, the socket test"
-              else
-                other=$((other + 1))
-                echo "===== run $runs: exit $status, another failure"
-              fi
-              grep -E 'panicked|FAILED|aborting' run.log | head -8
-              { grep -oE "^test .* FAILED" run.log || grep -oE "thread '[^']*'.* panicked" run.log | sed 's/ ([0-9]*)//' | head -1 || true; } >> failed.txt
-            fi
-          done
-          echo "RESULT ${{ matrix.code }} ${{ matrix.copy }}: runs=$runs socket_test_failures=$this_test other_failures=$other"
-          touch failed.txt; sort failed.txt | uniq -c | sed 's/^/RESULT by test: /'
+          python3 ../../ci/repeat.py "${{ matrix.code }} ${{ matrix.copy }}" "$BIN"

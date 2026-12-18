@@ -674,7 +674,9 @@ impl Scheduler {
         self.locals[me].sleeps.store(true, Ordering::SeqCst);
         self.idle.store(shared.sleeping.len(), Ordering::SeqCst);
         #[cfg(test)]
-        note_a_change();
+        if let Some(p) = self.poller_if_made() {
+            p.note_a_change();
+        }
         // A push reads `idle` after its fiber is on a queue. So this sees the fiber, or the push
         // sees this worker and wakes it.
         if self.has_a_fiber_for(me) {
@@ -1153,16 +1155,6 @@ pub(crate) fn wake(FiberRef(fiber): FiberRef) {
 #[no_mangle]
 pub extern "C" fn vx_available_parallelism() -> i64 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as i64)
-}
-
-/// A count that goes up each time a poll waits or a worker goes to sleep. A test waits on it.
-#[cfg(test)]
-pub(crate) static CHANGES: AtomicI64 = AtomicI64::new(0);
-
-#[cfg(test)]
-pub(crate) fn note_a_change() {
-    CHANGES.fetch_add(1, Ordering::SeqCst);
-    unsafe { crate::ffi::wait::vx_wake_all(CHANGES.as_ptr()) };
 }
 
 #[cfg(test)]
