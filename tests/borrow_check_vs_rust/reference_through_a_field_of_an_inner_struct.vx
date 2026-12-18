@@ -3,7 +3,9 @@
 // program 524).
 //
 // RUST: accepts
-// VX: accepts
+// VX: E4005
+// DIFFERS: bug #5191: Vx says that `r4` points at `q10`. The book says that a reference
+//   returned through a `&` field does not keep the struct borrowed.
 struct S {
   a : i64,
   b : i64,

@@ -347,7 +347,6 @@ impl<'a> TypeChecker<'a> {
                 owner,
                 BorrowRecord {
                     carried_from: None,
-                    through_reference: false,
                     is_mut,
                     scope_depth: self.scopes.len(),
                     borrower_name: Some(borrower.to_string()),
