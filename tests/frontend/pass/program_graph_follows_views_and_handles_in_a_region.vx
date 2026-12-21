@@ -13,6 +13,7 @@
 // writes `m`, and it does not write `k`.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
 // CHECK: "function": "hands_out_a_tensor",
 // CHECK-NEXT: "nodes": [
 // CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},

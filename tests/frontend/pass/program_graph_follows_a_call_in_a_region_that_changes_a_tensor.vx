@@ -10,6 +10,7 @@
 // so both edges into the transfer after the region have `"may": true`.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
 // CHECK: "function": "method_in_a_region",
 // CHECK-NEXT: "nodes": [
 // CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
@@ -51,21 +52,21 @@ struct Scale {
 }
 
 impl Scale {
-  fn apply(self : &Scale, t : &mut Tensor<f32, [4], Memory::HBM>) -> void {
-    t[0] = t[0] * self.k;
+  fn apply(self : &Scale, _t : &mut Tensor<f32, [4], Memory::HBM>) -> void {
     return;
   }
 }
 
-fn add_one(t : &mut Tensor<f32, [4], Memory::HBM>) -> void {
-  t[0] = t[0] + 1.0;
+fn add_one(_t : &mut Tensor<f32, [4], Memory::HBM>) -> void {
   return;
 }
 
 fn method_in_a_region() -> i32 {
   let mut x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
   spawn on(Topology::Device) {
-    let s = Scale { k: 2.0 };
+    let s = Scale {
+      k: 2.0
+    };
     s.apply(&mut x);
   }
   let _home = transfer(x, Memory::CPU_DRAM);

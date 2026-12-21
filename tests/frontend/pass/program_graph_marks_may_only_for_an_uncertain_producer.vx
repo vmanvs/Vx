@@ -13,6 +13,7 @@
 // `"may": true`.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
 // CHECK: "function": "reads_twice",
 // CHECK-NEXT: "nodes": [
 // CHECK-NEXT: {"id": 0, "kind": "param", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "name": "x", "param_index": 1},

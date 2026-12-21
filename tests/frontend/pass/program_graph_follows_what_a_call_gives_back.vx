@@ -14,6 +14,7 @@
 // still has its edges.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
 // CHECK: "function": "uses_made_tensors",
 // CHECK-NEXT: "nodes": [
 // CHECK-NEXT: {"id": 0, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "make"},

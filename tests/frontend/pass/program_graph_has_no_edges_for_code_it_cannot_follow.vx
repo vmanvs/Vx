@@ -67,11 +67,15 @@ fn make() -> Tensor<f32, [4], Memory::HBM> {
 }
 
 fn transfer_into_a_field() -> i32 {
-  let _w = Holder { t: transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM) };
+  let _w = Holder {
+    t: transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM)
+  };
   return 0;
 }
 
 fn call_into_a_field() -> i32 {
-  let _w = Holder { t: make() };
+  let _w = Holder {
+    t: make()
+  };
   return 0;
 }

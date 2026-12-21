@@ -15,6 +15,7 @@
 // after two passes, so after four passes only that transfer gives `a`.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
 // CHECK: "function": "fresh_each_pass",
 // CHECK-NEXT: "nodes": [
 // CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "loop": 0, "route_index": {{[0-9]+}}},
