@@ -126,10 +126,29 @@ jobs:
                   print("program_graph differs:", f)
           print(f"program_graph the same in {same} cells, different in {differ}")
           PY
-      - name: cargo test
-        if: always() && steps.build.outcome == 'success'
-        run: cargo test --release --workspace
 
+
+  test:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Build
+        run: |
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+      - name: cargo test
+        run: cargo test --release --workspace
   sabotage:
     needs: llvm
     runs-on: ubuntu-26.04
