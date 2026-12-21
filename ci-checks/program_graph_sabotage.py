@@ -44,7 +44,8 @@ SABOTAGES = [
     ("a written `&mut` parameter has no param_out node", PG,
      "            if !self.state.buffers[&b].written {\n",
      "            if true || !self.state.buffers[&b].written {\n",
-     CALL, '"kind": "param_out"'),
+     # Without the param_out node, the spawn node is the last one, so its line loses the comma.
+     CALL, 'program_graph_follows_a_call_that_changes_a_tensor.vx:22:16: error'),
     ("a region does not list the routes inside it", PG,
      "                            region.routes.push(index);\n",
      "                            let _ = index;\n",
@@ -99,6 +100,17 @@ def run_test(target):
               f"2>/dev/null | FileCheck {target} 2>&1")
 
 
+def marker(target, expected):
+    """For a unit test, the panic names the line of its `assert!`, not the text of it."""
+    if target != UNIT:
+        return expected
+    lines = pathlib.Path(DJ).read_text().splitlines()
+    at = next(i for i, l in enumerate(lines) if expected in l)
+    while "assert!(" not in lines[at]:
+        at -= 1
+    return f"src/diagnostics_json.rs:{at + 1}:"
+
+
 def main():
     targets = sorted({s[4] for s in SABOTAGES})
     build()
@@ -124,7 +136,7 @@ def main():
             file.write_text(text)
         if rc == 0:
             verdict = "NOT CAUGHT: the test passed"
-        elif expected in out:
+        elif marker(target, expected) in out:
             verdict = "caught, by the expected check"
         else:
             verdict = "FAILED FOR ANOTHER REASON"

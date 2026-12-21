@@ -162,6 +162,31 @@ jobs:
           scripts/build_solver_library.sh target/release/vxc
       - name: cargo test
         run: cargo test --release --workspace
+
+  freeze-on-main:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: d912580c37bb8b6aa777522988dba5ea18498e70
+      - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Build vxc of main
+        run: |
+          git log -1 --format='%H %s'
+          cargo build --release --bin vxc
+      - name: freeze.py --verify on main
+        run: |
+          python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen --verify || echo "freeze.py --verify FAILED on main too"
   sabotage:
     needs: llvm
     runs-on: ubuntu-26.04
