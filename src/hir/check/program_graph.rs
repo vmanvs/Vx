@@ -467,9 +467,7 @@ impl Walk<'_, '_> {
                     self.refuse("host code computes with a placed tensor");
                 }
             }
-            Statement::ExprStmt(e) => {
-                let _ = self.eval(&e.expr);
-            }
+            Statement::ExprStmt(e) => self.eval_discarded(&e.expr),
             Statement::Return(r) => self.return_value(r.expr.as_ref(), r.span),
             Statement::Assert(a) => {
                 if self.mentions_placed(&a.expr) {
@@ -663,34 +661,7 @@ impl Walk<'_, '_> {
                     None => Value::default(),
                 }
             }
-            Expr::If(i) => {
-                if self.mentions_placed(&i.cond) {
-                    self.refuse("an `if` on the host reads a placed tensor");
-                }
-                if i.is_comptime {
-                    // The checker kept one arm and emptied the other.
-                    let a = self.block_value(&i.then_block);
-                    let b = match &i.else_block {
-                        Some(e) => self.block_value(e),
-                        None => Value::default(),
-                    };
-                    self.no_chosen_value(&[a, b]);
-                    return Value::default();
-                }
-                let arms: Vec<&[Statement]> = std::iter::once(&i.then_block[..])
-                    .chain(i.else_block.as_deref())
-                    .collect();
-                self.branches(&arms, i.else_block.is_none());
-                Value::default()
-            }
-            Expr::Match(m) => {
-                if self.mentions_placed(&m.expr) {
-                    self.refuse("a `match` on the host reads a placed tensor");
-                }
-                let arms: Vec<&[Statement]> = m.arms.iter().map(|a| &a.body[..]).collect();
-                self.branches(&arms, false);
-                Value::default()
-            }
+            Expr::If(_) | Expr::Match(_) => self.choice(e, true),
             other => {
                 if self.mentions_placed(other) {
                     self.refuse(format!(
@@ -703,12 +674,64 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// Walks a block and gives the value it ends with.
-    fn block_value(&mut self, stmts: &[Statement]) -> Value {
+    /// An expression whose value the program does not use.
+    fn eval_discarded(&mut self, e: &Expr) {
+        match e {
+            Expr::If(_) | Expr::Match(_) => {
+                self.choice(e, false);
+            }
+            _ => {
+                let _ = self.eval(e);
+            }
+        }
+    }
+
+    /// An `if` or a `match`. With `used`, the program uses the value that an arm ends with.
+    fn choice(&mut self, e: &Expr, used: bool) -> Value {
+        match e {
+            Expr::If(i) => {
+                if self.mentions_placed(&i.cond) {
+                    self.refuse("an `if` on the host reads a placed tensor");
+                }
+                if i.is_comptime {
+                    // The checker kept one arm and emptied the other.
+                    let a = self.block_value(&i.then_block, used);
+                    let b = match &i.else_block {
+                        Some(e) => self.block_value(e, used),
+                        None => Value::default(),
+                    };
+                    self.no_chosen_value(&[a, b]);
+                    return Value::default();
+                }
+                let arms: Vec<&[Statement]> = std::iter::once(&i.then_block[..])
+                    .chain(i.else_block.as_deref())
+                    .collect();
+                self.branches(&arms, i.else_block.is_none(), used);
+            }
+            Expr::Match(m) => {
+                if self.mentions_placed(&m.expr) {
+                    self.refuse("a `match` on the host reads a placed tensor");
+                }
+                let arms: Vec<&[Statement]> = m.arms.iter().map(|a| &a.body[..]).collect();
+                self.branches(&arms, false, used);
+            }
+            _ => unreachable!("only an `if` or a `match` chooses"),
+        }
+        Value::default()
+    }
+
+    /// Walks a block and gives the value it ends with. Without `used`, the program does not
+    /// use that value, so the block gives no value.
+    fn block_value(&mut self, stmts: &[Statement], used: bool) -> Value {
         match stmts.split_last() {
             Some((Statement::ExprStmt(e), rest)) if !e.has_semi => {
                 self.stmts(rest);
-                self.eval(&e.expr)
+                if used {
+                    self.eval(&e.expr)
+                } else {
+                    self.eval_discarded(&e.expr);
+                    Value::default()
+                }
             }
             _ => {
                 self.stmts(stmts);
@@ -729,15 +752,15 @@ impl Walk<'_, '_> {
     }
 
     /// Walks each arm from the same state, and joins the states where the arms end. With
-    /// `may_skip`, the program can also skip all the arms.
-    fn branches(&mut self, arms: &[&[Statement]], may_skip: bool) {
+    /// `may_skip`, the program can also skip all the arms. `used` is as for `choice`.
+    fn branches(&mut self, arms: &[&[Statement]], may_skip: bool, used: bool) {
         let before: Reached = (self.state.clone(), self.reachable);
         let mut ends: Vec<Reached> = Vec::new();
         let mut values = Vec::new();
         for arm in arms {
             self.state = before.0.clone();
             self.reachable = before.1;
-            values.push(self.block_value(arm));
+            values.push(self.block_value(arm, used));
             ends.push((std::mem::take(&mut self.state), self.reachable));
         }
         self.no_chosen_value(&values);
@@ -857,7 +880,10 @@ impl Walk<'_, '_> {
             self.refuse("a `transfer` moves the result of a call or a region directly");
         }
         let Some(index) = t.route_index else {
-            self.refuse("a `transfer` has no record in `routes`");
+            self.refuse(format!(
+                "the `transfer` at line {} has no record in `routes`",
+                t.span.line
+            ));
             return Value::default();
         };
         if !self.owns_route(index) {
@@ -1159,7 +1185,10 @@ impl Walk<'_, '_> {
                             region.routes.push(index);
                         }
                     }
-                    None => self.refuse("a `transfer` has no record in `routes`"),
+                    None => self.refuse(format!(
+                        "the `transfer` at line {} in a `spawn` region has no record in `routes`",
+                        t.span.line
+                    )),
                 }
                 true
             }

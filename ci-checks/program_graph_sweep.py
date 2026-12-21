@@ -68,6 +68,8 @@ def main():
                 stats["no record"] += 1
                 continue
             stats["records"] += 1
+            if rc != 0:
+                stats["records of a compile that failed"] += 1
             graphs = rec.get("program_graph")
             if graphs is None:
                 problems.append(f"{path}: the record has no program_graph")
@@ -100,6 +102,8 @@ def main():
                     stats["graphs without edges"] += 1
                     why = re.sub(r"`[A-Za-z_][A-Za-z_0-9]*`", lambda m: m.group(0) if m.group(0) in KEEP else "`NAME`", g["edges_absent_reason"])
                     why = re.sub(r"[0-9]+", "N", why)
+                    if rc != 0:
+                        why = "[the compile failed] " + why
                     reasons[why] += 1
                     examples.setdefault(why, f"{path}: {fn}")
                     if any(l["carried"] for l in g["loops"]):
@@ -123,7 +127,7 @@ def main():
     print("== node kinds")
     for k, v in kinds.most_common():
         print(f"  {k}: {v}")
-    print("== why a graph has no edges")
+    print("== why a graph has no edges (each file is compiled without the flags of its RUN line)")
     for k, v in reasons.most_common():
         print(f"  {v:6}  {k}")
         print(f"          for example {examples[k]}")

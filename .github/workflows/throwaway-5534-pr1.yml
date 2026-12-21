@@ -88,6 +88,17 @@ jobs:
             target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/dev/null \
               | python3 -c 'import json,sys; s=sys.stdin.read(); d,_=json.JSONDecoder().raw_decode(s[s.index("{"):]); fns=open(sys.argv[1]).read(); [print(json.dumps(g)) for g in d["program_graph"] if ("fn "+g["function"]+"(") in fns]' "$f"
           done
+      - name: A transfer with no route, with and without its machine
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          f=tests/backend/fail/a_region_on_the_intel_gpu_says_why_it_gets_no_image.vx
+          show='import json,sys; s=sys.stdin.read(); d,_=json.JSONDecoder().raw_decode(s[s.index("{"):]); print("routes:", len(d.get("routes", []))); [print(json.dumps(g)) for g in d["program_graph"] if g["function"]=="main"]'
+          echo "== without --machine"
+          target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/tmp/err.txt | python3 -c "$show" || true
+          head -5 /tmp/err.txt
+          echo "== with --machine fleet/arc-a770.vx"
+          target/release/vxc "$f" --machine fleet/arc-a770.vx --host default --action emit-mlir -o /dev/null --diagnostics-json - 2>/tmp/err.txt | python3 -c "$show" || true
+          head -5 /tmp/err.txt
       - name: Sweep the corpus
         if: always() && steps.build.outcome == 'success'
         run: python3 ci-checks/program_graph_sweep.py
@@ -109,7 +120,9 @@ jobs:
         if: always() && steps.freeze.outcome == 'failure'
         run: |
           python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen_b > /dev/null 2>&1 || true
-          diff -r -x .probes /tmp/frozen /tmp/frozen_b | head -60 || true
+          diff -r -x .probes /tmp/frozen /tmp/frozen_b > /tmp/freeze.diff || true
+          echo "changed lines: $(grep -c '^[<>]' /tmp/freeze.diff)"
+          echo "changed lines that are not a \"file\" path: $(grep '^[<>]' /tmp/freeze.diff | grep -vc '"file": "/tmp/frozen')"
           echo "== the program_graph part of every cell, compared"
           python3 - <<'PY'
           import json, os

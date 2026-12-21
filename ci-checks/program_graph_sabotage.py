@@ -59,6 +59,12 @@ SABOTAGES = [
      "            if !bb.producers.contains_key(node) {\n",
      "            if false && !bb.producers.contains_key(node) {\n",
      BRANCHES, '{"from": 1, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true}'),
+    ("an `if` statement counts as a chosen value", PG,
+     "            Statement::ExprStmt(e) => self.eval_discarded(&e.expr),\n",
+     "            Statement::ExprStmt(e) => {\n"
+     "                let _ = self.eval(&e.expr);\n"
+     "            }\n",
+     BRANCHES, 'CHECK-NEXT: "edges": ['),
     ("a route does not get its index", TR,
      "        t.route_index = Some(self.traffic.staging_routes.len());\n",
      "",
