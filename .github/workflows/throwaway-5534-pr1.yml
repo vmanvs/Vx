@@ -80,22 +80,52 @@ jobs:
             echo "== $f"
             target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck "$f"
           done
-      - name: Print one graph
+      - name: Print the graphs of the new fixtures
         if: always() && steps.build.outcome == 'success'
-        run: target/release/vxc tests/frontend/pass/program_graph_links_a_transfer_to_the_region_that_reads_it.vx --action emit-mlir -o /dev/null --diagnostics-json - | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps([g for g in d["program_graph"] if g["function"]=="main"], indent=1))'
+        run: |
+          for f in tests/frontend/pass/program_graph_*.vx; do
+            echo "== $f"
+            target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/dev/null \
+              | python3 -c 'import json,sys; s=sys.stdin.read(); d,_=json.JSONDecoder().raw_decode(s[s.index("{"):]); fns=open(sys.argv[1]).read(); [print(json.dumps(g)) for g in d["program_graph"] if ("fn "+g["function"]+"(") in fns]' "$f"
+          done
       - name: Sweep the corpus
         if: always() && steps.build.outcome == 'success'
         run: python3 ci-checks/program_graph_sweep.py
-      - name: Determinism (two runs and freeze --verify)
+      - name: Determinism of the new fixtures
         if: always() && steps.build.outcome == 'success'
         run: |
           set -e
           for f in tests/frontend/pass/program_graph_*.vx; do
             a=$(target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/dev/null || true)
             b=$(target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/dev/null || true)
-            [ "$a" = "$b" ] || { echo "differs: $f"; exit 1; }
+            [ -n "$a" ] && [ "$a" = "$b" ] || { echo "differs or empty: $f"; exit 1; }
           done
-          python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen --verify
+          echo "the same bytes in two processes"
+      - name: freeze.py --verify
+        id: freeze
+        if: always() && steps.build.outcome == 'success'
+        run: python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen --verify
+      - name: What differs between two freeze.py runs
+        if: always() && steps.freeze.outcome == 'failure'
+        run: |
+          python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen_b > /dev/null 2>&1 || true
+          diff -r -x .probes /tmp/frozen /tmp/frozen_b | head -60 || true
+          echo "== the program_graph part of every cell, compared"
+          python3 - <<'PY'
+          import json, os
+          same = differ = 0
+          for f in sorted(os.listdir("/tmp/frozen")):
+              if not f.endswith(".json") or f == "INDEX.json":
+                  continue
+              a = json.load(open(f"/tmp/frozen/{f}"))["prediction"].get("program_graph")
+              b = json.load(open(f"/tmp/frozen_b/{f}"))["prediction"].get("program_graph")
+              if a == b:
+                  same += 1
+              else:
+                  differ += 1
+                  print("program_graph differs:", f)
+          print(f"program_graph the same in {same} cells, different in {differ}")
+          PY
       - name: cargo test
         if: always() && steps.build.outcome == 'success'
         run: cargo test --release --workspace
@@ -117,7 +147,7 @@ jobs:
           key: ${{ needs.llvm.outputs.key }}
       - name: Build the solver library
         run: |
-          cargo build --bin vxc
+          cargo build
           scripts/build_solver_library.sh target/debug/vxc
       - name: Sabotages
         run: python3 ci-checks/program_graph_sabotage.py

@@ -9,9 +9,11 @@ import collections
 import concurrent.futures
 import glob
 import json
+import re
 import subprocess
 import sys
 
+KEEP = {"`spawn`", "`transfer`", "`if`", "`match`", "`assert`", "`routes`", "`spawn_regions`", "`mut`"}
 OURS = ("program_graph.rs", "diagnostics_json.rs", "report.rs")
 
 
@@ -41,6 +43,7 @@ def main():
     problems = []
     other_panics = []
     reasons = collections.Counter()
+    examples = {}
     stats = collections.Counter()
     kinds = collections.Counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -95,7 +98,10 @@ def main():
                     problems.append(f"{path}: {fn}: edges and edges_absent_reason disagree")
                 if g["edges"] is None:
                     stats["graphs without edges"] += 1
-                    reasons[g["edges_absent_reason"].split("`")[0]] += 1
+                    why = re.sub(r"`[A-Za-z_][A-Za-z_0-9]*`", lambda m: m.group(0) if m.group(0) in KEEP else "`NAME`", g["edges_absent_reason"])
+                    why = re.sub(r"[0-9]+", "N", why)
+                    reasons[why] += 1
+                    examples.setdefault(why, f"{path}: {fn}")
                     if any(l["carried"] for l in g["loops"]):
                         problems.append(f"{path}: {fn}: carried edges without edges")
                 else:
@@ -120,6 +126,7 @@ def main():
     print("== why a graph has no edges")
     for k, v in reasons.most_common():
         print(f"  {v:6}  {k}")
+        print(f"          for example {examples[k]}")
     print(f"== panics outside the new code: {len(other_panics)}")
     for p in other_panics[:20]:
         print(f"  {p}")
