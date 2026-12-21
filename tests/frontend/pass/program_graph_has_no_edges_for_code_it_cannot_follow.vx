@@ -10,6 +10,9 @@
 // `"edges"` is `null` and `edges_absent_reason` says why. The nodes stay, so each transfer still
 // names its route.
 //
+// The same holds when a `transfer` or a call that returns a placed tensor gives a field of a
+// struct. The graph does not follow fields, so those functions get no edges either.
+//
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
 // CHECK: "program_graph": [
 // CHECK-NEXT: {
@@ -21,6 +24,16 @@
 // CHECK-NEXT: "edges": null,
 // CHECK-NEXT: "loops": [],
 // CHECK-NEXT: "edges_absent_reason": "host code reads a placed tensor in an element access"
+// CHECK: "function": "transfer_into_a_field",
+// CHECK-NEXT: "nodes": [],
+// CHECK-NEXT: "edges": null,
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": "host code reads a placed tensor in a struct field"
+// CHECK: "function": "call_into_a_field",
+// CHECK-NEXT: "nodes": [],
+// CHECK-NEXT: "edges": null,
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": "host code reads a placed tensor in a struct field"
 
 Memory CPU_DRAM {}
 
@@ -40,5 +53,25 @@ fn main() -> i32 {
   let x = transfer(h, Memory::HBM);
   let back = transfer(x, Memory::CPU_DRAM);
   let first = back[0];
+  let _t = transfer_into_a_field();
+  let _c = call_into_a_field();
   return first as i32;
+}
+
+struct Holder {
+  t : Tensor<f32, [4], Memory::HBM>,
+}
+
+fn make() -> Tensor<f32, [4], Memory::HBM> {
+  return transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+}
+
+fn transfer_into_a_field() -> i32 {
+  let _w = Holder { t: transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM) };
+  return 0;
+}
+
+fn call_into_a_field() -> i32 {
+  let _w = Holder { t: make() };
+  return 0;
 }

@@ -106,7 +106,7 @@ use crate::report::{FnProgramGraph, GraphNode, ResidentSet, SpawnRegionTraffic, 
 ///       ],
 ///       "edges": [                      // null iff edges_absent_reason is not null
 ///         {"from": 0, "to": 1, "buffer": "x", "space": "GPU_HBM", "buffer_bytes": 16,
-///          "may": false}                // true when the dependency may not happen
+///          "may": false}                // true when the producer is not certain
 ///       ],
 ///       "loops": [                      // the host loops that hold a node
 ///         {"id": 0, "parent": null, "trip_count": 4, "line": 13, "column": 3,
@@ -148,18 +148,21 @@ use crate::report::{FnProgramGraph, GraphNode, ResidentSet, SpawnRegionTraffic, 
 ///    must multiply by how often each site runs; summing the entries as they stand
 ///    undercounts exactly by that factor.
 ///
-/// `program_graph` was added for #5534 and is **additive** likewise. `routes` and
-/// `spawn_regions` say how many bytes each step moves. The graph says which step produced the
-/// bytes that another step reads. Four rules a consumer must know.
+/// `program_graph` is **additive** likewise. `routes` and `spawn_regions` say how many bytes
+/// each step moves. The graph says which step produced the bytes that another step reads. Five
+/// rules a consumer must know.
 ///
-/// 1. Every edge goes from a lower node id to a higher one, so the edges form a DAG. A host
-///    loop is walked once. A buffer that one pass writes and the next pass reads is in the
-///    loop's `carried` list, never in `edges`.
+/// 1. Every edge goes from a lower node id to a higher one, so the edges form a DAG. The nodes
+///    of a host loop are made once. An edge into a loop from outside it says that a pass of
+///    the loop reads those bytes. A read in a later pass of bytes that an earlier pass
+///    produced is in the loop's `carried` list, never in `edges`.
 /// 2. A `spawn` region that writes a buffer keeps the producers from before it, with `may`
 ///    set: the region may write only some of the elements.
-/// 3. A function whose code the graph cannot follow has `"edges": null` and a reason. Its
+/// 3. `may` says that the producer is not certain. It does not say whether the reader runs: a
+///    read inside an `if` has `"may": false` when its producer is certain.
+/// 4. A function whose code the graph cannot follow has `"edges": null` and a reason. Its
 ///    nodes stay, so `route_index` and `spawn_region_index` still name their records.
-/// 4. `buffer_bytes` is the size of the whole buffer, not the bytes that a step reads.
+/// 5. `buffer_bytes` is the size of the whole buffer, not the bytes that a step reads.
 ///    `spawn_regions` has those.
 ///
 /// `resident_sets` was added after the initial release of this schema. It is **additive** — a
@@ -494,7 +497,7 @@ fn graph_buffer_json(
     )
 }
 
-/// The program graph of one function (#5534), one node or edge on each line.
+/// The program graph of one function, one node or edge on each line.
 fn program_graph_json(g: &FnProgramGraph) -> String {
     let lines = |items: Vec<String>| {
         if items.is_empty() {

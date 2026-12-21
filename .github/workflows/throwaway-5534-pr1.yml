@@ -1,4 +1,4 @@
-name: Throwaway check of the program graph (Vx#5534 PR 1)
+name: Throwaway check of the program graph
 
 on:
   push:
@@ -48,7 +48,7 @@ jobs:
       - name: Trailing whitespace in changed files
         if: always()
         run: |
-          if grep -nE '[[:space:]]+$' src/hir/check/program_graph.rs src/diagnostics_json.rs src/report.rs docs/memory_algebra.md tests/frontend/pass/program_graph_*.vx; then exit 1; fi
+          if grep -nE '[[:space:]]+$' src/hir/check/program_graph.rs src/diagnostics_json.rs src/report.rs src/hir/env.rs docs/memory_algebra.md tests/frontend/pass/program_graph_*.vx; then exit 1; fi
       - name: cargo fmt
         if: always()
         run: cargo fmt --all -- --check
@@ -74,12 +74,13 @@ jobs:
       - name: New fixtures
         if: always() && steps.build.outcome == 'success'
         run: |
-          set -e
           which FileCheck
+          bad=0
           for f in tests/frontend/pass/program_graph_*.vx; do
             echo "== $f"
-            target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck "$f"
+            target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/tmp/err.txt | FileCheck "$f" || { bad=1; head -20 /tmp/err.txt; }
           done
+          exit $bad
       - name: Print the graphs of the new fixtures
         if: always() && steps.build.outcome == 'success'
         run: |
@@ -88,17 +89,6 @@ jobs:
             target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/dev/null \
               | python3 -c 'import json,sys; s=sys.stdin.read(); d,_=json.JSONDecoder().raw_decode(s[s.index("{"):]); fns=open(sys.argv[1]).read(); [print(json.dumps(g)) for g in d["program_graph"] if ("fn "+g["function"]+"(") in fns]' "$f"
           done
-      - name: A transfer with no route, with and without its machine
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          f=tests/backend/fail/a_region_on_the_intel_gpu_says_why_it_gets_no_image.vx
-          show='import json,sys; s=sys.stdin.read(); d,_=json.JSONDecoder().raw_decode(s[s.index("{"):]); print("routes:", len(d.get("routes", []))); [print(json.dumps(g)) for g in d["program_graph"] if g["function"]=="main"]'
-          echo "== without --machine"
-          target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/tmp/err.txt | python3 -c "$show" || true
-          head -5 /tmp/err.txt
-          echo "== with --machine fleet/arc-a770.vx"
-          target/release/vxc "$f" --machine fleet/arc-a770.vx --host default --action emit-mlir -o /dev/null --diagnostics-json - 2>/tmp/err.txt | python3 -c "$show" || true
-          head -5 /tmp/err.txt
       - name: Sweep the corpus
         if: always() && steps.build.outcome == 'success'
         run: python3 ci-checks/program_graph_sweep.py
@@ -163,33 +153,10 @@ jobs:
       - name: cargo test
         run: cargo test --release --workspace
 
-  freeze-on-main:
-    needs: llvm
-    runs-on: ubuntu-26.04
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: d912580c37bb8b6aa777522988dba5ea18498e70
-      - uses: ./.github/actions/install-rust
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ${{ needs.llvm.outputs.key }}-test
-          save-if: 'false'
-      - uses: ./.github/actions/use-own-llvm
-        with:
-          key: ${{ needs.llvm.outputs.key }}
-      - name: Build vxc of main
-        run: |
-          git log -1 --format='%H %s'
-          cargo build --release --bin vxc
-      - name: freeze.py --verify on main
-        run: |
-          python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen --verify || echo "freeze.py --verify FAILED on main too"
   sabotage:
     needs: llvm
     runs-on: ubuntu-26.04
+    timeout-minutes: 340
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:

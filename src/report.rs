@@ -289,14 +289,16 @@ pub struct GraphNode {
 pub struct GraphEdge {
     pub from: usize,
     pub to: usize,
-    /// The variable that holds the buffer.
+    /// The variable that holds the buffer. Empty when no variable holds it, as for the result
+    /// of a call that goes directly into another call.
     pub buffer: String,
     pub space: crate::syntax::MemorySpace,
     pub device: Option<String>,
     /// The size of the whole buffer in bytes. `None` when the shape is not known statically.
     pub buffer_bytes: Option<u64>,
-    /// `true` when the dependency may not happen: an `if` chose between producers, a write
-    /// changed only some elements, or a call may have written the buffer.
+    /// `true` when the producer is not certain: an `if` chose between producers, a write
+    /// changed only some elements, a call may have written the buffer, or the variable may
+    /// name another buffer. It does not say whether the node `to` runs.
     pub may: bool,
 }
 
@@ -309,13 +311,13 @@ pub struct GraphLoop {
     pub trip_count: Option<u64>,
     pub line: usize,
     pub column: usize,
-    /// The buffers that one pass produces and the next pass reads.
+    /// The bytes that one pass produces and a later pass reads.
     pub carried: Vec<CarriedEdge>,
 }
 
-/// A dependency from one pass of a loop to the next: the node `to` reads, in the next pass,
-/// the bytes that the node `from` produced. `to` comes before or at `from` in the loop body,
-/// which is why this is not an edge of the DAG.
+/// A dependency from one pass of a loop to a later pass: the node `to` reads, in a later
+/// pass, the bytes that the node `from` produced in an earlier pass. `to` can come before, at
+/// or after `from` in the loop body, so this is not an edge of the DAG.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedEdge {
     pub from: usize,

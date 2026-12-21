@@ -6,9 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// The program graph of one function: which step produces the bytes that another step reads
-// (Vx#5534). `routes` and `spawn_regions` in `--diagnostics-json` say how many bytes each step
-// moves. This pass connects those steps.
+// The program graph of one function: which step produces the bytes that another step reads.
+// `routes` and `spawn_regions` in `--diagnostics-json` say how many bytes each step moves. This
+// pass connects those steps.
 //
 // The pass runs after the checker finished a function, on the checked body. It follows each
 // placed tensor by its local ID, never by its name. It gives up on the whole function when it
@@ -36,6 +36,13 @@ pub(crate) struct PlacedLocal {
 type NodeId = usize;
 type BufferId = usize;
 
+/// The node that `add_node` gives after the walk gave up because a loop pass did not match the
+/// first pass. No edge is made after the walk gave up, so nothing reads this id.
+const NO_NODE: NodeId = usize::MAX;
+
+/// The most passes of one loop that the walk makes before it gives up.
+const MAX_LOOP_PASSES: usize = 16;
+
 /// How a buffer got its value when no node of the graph produced it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Origin {
@@ -43,17 +50,27 @@ enum Origin {
     Alloc { uninit: bool },
 }
 
+/// A node that may have produced the bytes a buffer holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Producer {
+    /// The node only may have produced them.
+    may: bool,
+    /// The walk number when the node produced them. A loop pass compares it with the number
+    /// at its own start, to find bytes from an earlier pass.
+    pass: u32,
+}
+
 /// One placed tensor: a piece of memory, which several variables can name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Buffer {
     name: String,
     space: MemorySpace,
     device: Option<String>,
     bytes: Option<u64>,
     span: Span,
-    /// The nodes that may have produced the bytes the buffer holds now. The flag is `true` when
-    /// the node only may have produced them.
-    producers: BTreeMap<NodeId, bool>,
+    /// The host loop that made the buffer.
+    loop_id: Option<usize>,
+    producers: BTreeMap<NodeId, Producer>,
     /// The value the buffer had before any node wrote it, while nothing read it yet. The flag
     /// is `true` when a node may have replaced that value since.
     origin: Option<(Origin, bool)>,
@@ -62,7 +79,7 @@ struct Buffer {
 }
 
 /// What the walk knows at one point of the function.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct State {
     /// The buffers each placed variable may name.
     vars: BTreeMap<LocalId, BTreeSet<BufferId>>,
@@ -72,35 +89,81 @@ struct State {
 /// The state at one point, and whether the program can reach that point.
 type Reached = (State, bool);
 
-/// The placed buffers an expression gives, each with the variable it was read through.
+/// One placed buffer that an expression gives: the variable it was read through, the buffer,
+/// and whether the variable only may name that buffer.
+type Read = (Option<LocalId>, BufferId, bool);
+
+/// The placed buffers an expression gives.
 #[derive(Debug, Default)]
 struct Value {
-    reads: Vec<(Option<LocalId>, BufferId)>,
+    reads: Vec<Read>,
     /// The node that made a new value, when the expression is a call or a `spawn` region.
     made_by: Option<NodeId>,
+}
+
+/// What a call gives back.
+enum CallResult {
+    /// A placed tensor. `alloc` is `Some(uninit)` for a `Tensor` constructor.
+    Placed {
+        placed: PlacedLocal,
+        alloc: Option<bool>,
+    },
+    NotPlaced,
+    /// The graph cannot find the type that the call gives back.
+    Unknown,
 }
 
 /// A host loop that the walk is inside.
 struct LoopFrame {
     id: usize,
-    /// Each read in the loop: the node that read, the variable it read through, the buffer.
-    reads: Vec<(NodeId, Option<LocalId>, BufferId)>,
     breaks: Vec<State>,
     continues: Vec<State>,
+    /// The walk number at the start of this pass, when the pass is not the first one.
+    later_pass: Option<u32>,
+}
+
+/// What the first pass of a loop made: its ranges in `sites` and `buffer_sites`, and the end
+/// of the loops inside it in `loops`.
+#[derive(Debug, Clone, Copy)]
+struct LoopSpan {
+    site_start: usize,
+    site_end: usize,
+    buffer_start: usize,
+    buffer_end: usize,
+    loops_end: usize,
+}
+
+/// Where a later pass of a loop is in the records of the first pass.
+#[derive(Debug, Clone, Copy)]
+struct Cursor {
+    site: usize,
+    buffer: usize,
+    host_loop: usize,
 }
 
 /// What a `spawn` region does to the buffers from outside it.
 #[derive(Default)]
 struct RegionUse {
-    reads: BTreeSet<(Option<LocalId>, BufferId)>,
+    /// The buffers the region reads. The flag is `true` when the variable only may name the
+    /// buffer.
+    reads: BTreeMap<(Option<LocalId>, BufferId), bool>,
     /// The buffers the region writes. The flag is `true` when the write may not happen or may
     /// go to another buffer.
     writes: BTreeMap<BufferId, bool>,
     routes: Vec<usize>,
     /// Views made inside the region, and the buffers each one may be part of.
     views: BTreeMap<LocalId, BTreeSet<BufferId>>,
+    /// The variables declared inside the region.
+    locals: BTreeSet<LocalId>,
     /// How many conditions the current statement is inside.
     depth: u32,
+}
+
+impl RegionUse {
+    fn read(&mut self, via: Option<LocalId>, b: BufferId, may: bool) {
+        let entry = self.reads.entry((via, b)).or_insert(may);
+        *entry = *entry && may;
+    }
 }
 
 struct Walk<'w, 't> {
@@ -112,6 +175,8 @@ struct Walk<'w, 't> {
     nodes: Vec<GraphNode>,
     edges: BTreeMap<(NodeId, NodeId, BufferId), GraphEdge>,
     loops: Vec<GraphLoop>,
+    /// The carried edges of each loop.
+    carried: BTreeMap<usize, BTreeMap<(NodeId, NodeId, BufferId), CarriedEdge>>,
     frames: Vec<LoopFrame>,
     /// The `param` or `alloc` node of each buffer, once a read made one.
     origin_nodes: BTreeMap<BufferId, NodeId>,
@@ -121,6 +186,17 @@ struct Walk<'w, 't> {
     exits: Vec<State>,
     next_buffer: BufferId,
     refusal: Option<String>,
+    /// The walk number. Each later pass of a loop takes a new one.
+    pass: u32,
+    /// Each node that is a step of the program, in the order the first walk made them.
+    sites: Vec<NodeId>,
+    /// Each buffer, in the order the first walk made them.
+    buffer_sites: Vec<BufferId>,
+    loop_spans: BTreeMap<usize, LoopSpan>,
+    /// Set while the walk makes a later pass of a loop: it then makes no new node or loop.
+    cursor: Option<Cursor>,
+    /// The buffer of the first walk that each buffer of a later pass stands for.
+    canonical_of: BTreeMap<BufferId, BufferId>,
 }
 
 impl TypeChecker<'_> {
@@ -191,6 +267,7 @@ impl TypeChecker<'_> {
             nodes: Vec::new(),
             edges: BTreeMap::new(),
             loops: Vec::new(),
+            carried: BTreeMap::new(),
             frames: Vec::new(),
             origin_nodes: BTreeMap::new(),
             state: State::default(),
@@ -198,6 +275,12 @@ impl TypeChecker<'_> {
             exits: Vec::new(),
             next_buffer: 0,
             refusal: None,
+            pass: 0,
+            sites: Vec::new(),
+            buffer_sites: Vec::new(),
+            loop_spans: BTreeMap::new(),
+            cursor: None,
+            canonical_of: BTreeMap::new(),
         };
         walk.function_body(func);
         walk.finish()
@@ -246,7 +329,8 @@ impl Walk<'_, '_> {
         if self.reachable {
             self.exits.push(self.state.clone());
         }
-        let Some(end) = merge_all(std::mem::take(&mut self.exits)) else {
+        let exits = std::mem::take(&mut self.exits);
+        let Some(end) = self.join(exits) else {
             return;
         };
         // A `&mut` parameter that the function wrote gives its bytes back to the caller.
@@ -256,7 +340,7 @@ impl Walk<'_, '_> {
             if !self.state.buffers[&b].written {
                 continue;
             }
-            let reads = vec![(None, b)];
+            let reads = vec![(None, b, false)];
             self.make_origins(&reads);
             let buf = &self.state.buffers[&b];
             let (space, device) = (buf.space.clone(), buf.device.clone());
@@ -273,6 +357,17 @@ impl Walk<'_, '_> {
     fn new_buffer(&mut self, name: &str, placed: &PlacedLocal, span: Span) -> BufferId {
         let b = self.next_buffer;
         self.next_buffer += 1;
+        match &mut self.cursor {
+            None => self.buffer_sites.push(b),
+            Some(c) => match self.buffer_sites.get(c.buffer) {
+                Some(&first) => {
+                    c.buffer += 1;
+                    self.canonical_of.insert(b, first);
+                }
+                None => self.refuse("a later pass of a loop makes a buffer that the first did not"),
+            },
+        }
+        let loop_id = self.frames.last().map(|f| f.id);
         self.state.buffers.insert(
             b,
             Buffer {
@@ -281,12 +376,18 @@ impl Walk<'_, '_> {
                 device: placed.device.clone(),
                 bytes: placed.bytes,
                 span,
+                loop_id,
                 producers: BTreeMap::new(),
                 origin: None,
                 written: false,
             },
         );
         b
+    }
+
+    /// The buffer of the first walk that `b` stands for.
+    fn canon(&self, b: BufferId) -> BufferId {
+        self.canonical_of.get(&b).copied().unwrap_or(b)
     }
 
     fn buffer_mut(&mut self, b: BufferId) -> &mut Buffer {
@@ -296,14 +397,36 @@ impl Walk<'_, '_> {
             .expect("a buffer of the program graph is in the state")
     }
 
-    /// Adds a node. `fill` sets the fields that only some kinds of node have.
+    /// The node `node` made the bytes that the new buffer `b` holds.
+    fn produce(&mut self, b: BufferId, node: NodeId) {
+        let pass = self.pass;
+        (self.buffer_mut(b).producers).insert(node, Producer { may: false, pass });
+    }
+
+    /// Adds a node. `fill` sets the fields that only some kinds of node have. A later pass of
+    /// a loop gives the node that the first pass made at the same place.
     fn add_node(
         &mut self,
         kind: GraphNodeKind,
         span: Span,
         fill: impl FnOnce(&mut GraphNode),
     ) -> NodeId {
-        let in_loop = !matches!(kind, GraphNodeKind::Param | GraphNodeKind::Alloc);
+        let is_site = !matches!(kind, GraphNodeKind::Param | GraphNodeKind::Alloc);
+        if let Some(c) = &mut self.cursor {
+            assert!(
+                is_site,
+                "a later pass of a loop makes no `param` or `alloc` node"
+            );
+            let n = self.sites.get(c.site).copied();
+            c.site += 1;
+            return match n {
+                Some(n) if self.nodes[n].kind == kind => n,
+                _ => {
+                    self.refuse("a later pass of a loop makes other steps than the first pass");
+                    NO_NODE
+                }
+            };
+        }
         let mut node = GraphNode {
             kind,
             topology: None,
@@ -311,7 +434,7 @@ impl Walk<'_, '_> {
             device: None,
             line: span.line,
             column: span.column,
-            loop_id: if in_loop {
+            loop_id: if is_site {
                 self.frames.last().map(|f| f.id)
             } else {
                 None
@@ -325,25 +448,38 @@ impl Walk<'_, '_> {
         };
         fill(&mut node);
         self.nodes.push(node);
-        self.nodes.len() - 1
+        let id = self.nodes.len() - 1;
+        if is_site {
+            self.sites.push(id);
+        }
+        id
     }
 
     /// Makes the `param` or `alloc` node of each buffer in `reads` that still has its first
     /// value. Called before the node that reads them, so that every edge goes forward.
-    fn make_origins(&mut self, reads: &[(Option<LocalId>, BufferId)]) {
-        for &(_, b) in reads {
+    fn make_origins(&mut self, reads: &[Read]) {
+        for &(_, b, _) in reads {
             let Some((origin, may)) = self.state.buffers[&b].origin else {
                 continue;
             };
-            let node = match self.origin_nodes.get(&b) {
+            let key = self.canon(b);
+            let node = match self.origin_nodes.get(&key) {
                 Some(&node) => node,
+                None if self.cursor.is_some() => {
+                    self.refuse(
+                        "a later pass of a loop reads the first value of a buffer, and the first \
+                         pass did not",
+                    );
+                    continue;
+                }
                 None => {
                     let buf = &self.state.buffers[&b];
-                    let (name, space, device, span) = (
+                    let (name, space, device, span, loop_id) = (
                         buf.name.clone(),
                         buf.space.clone(),
                         buf.device.clone(),
                         buf.span,
+                        buf.loop_id,
                     );
                     let kind = match origin {
                         Origin::Param(_) => GraphNodeKind::Param,
@@ -355,49 +491,96 @@ impl Walk<'_, '_> {
                         n.name = Some(name);
                         if let Origin::Param(i) = origin {
                             n.param_index = Some(i);
+                        } else {
+                            n.loop_id = loop_id;
                         }
                     });
-                    self.origin_nodes.insert(b, node);
+                    self.origin_nodes.insert(key, node);
                     node
                 }
             };
+            let pass = self.pass;
             let buf = self.buffer_mut(b);
             buf.origin = None;
-            let entry = buf.producers.entry(node).or_insert(may);
-            *entry = *entry && may;
+            let entry = buf.producers.entry(node).or_insert(Producer { may, pass });
+            entry.may = entry.may && may;
         }
     }
 
-    /// Adds an edge from each producer of each buffer in `reads` to the node `to`.
-    fn link(&mut self, to: NodeId, reads: &[(Option<LocalId>, BufferId)], may: bool) {
-        for &(via, b) in reads {
-            for frame in &mut self.frames {
-                frame.reads.push((to, via, b));
-            }
+    /// The loop whose earlier pass produced the bytes that `to` reads from `from`, when the
+    /// walk is in a later pass of that loop.
+    fn carried_loop(&self, from: NodeId, to: NodeId, pass: u32) -> Option<usize> {
+        self.frames.iter().rev().find_map(|f| {
+            let start = f.later_pass?;
+            (pass < start && self.in_loop(from, f.id) && self.in_loop(to, f.id)).then_some(f.id)
+        })
+    }
+
+    /// Adds an edge from each producer of each buffer in `reads` to the node `to`. In a later
+    /// pass of a loop, bytes from an earlier pass give a carried edge.
+    fn link(&mut self, to: NodeId, reads: &[Read], may: bool) {
+        if self.refusal.is_some() {
+            return;
+        }
+        for &(_, b, read_may) in reads {
+            let key = self.canon(b);
             let buf = &self.state.buffers[&b];
-            for (&from, &producer_may) in &buf.producers {
+            let producers: Vec<(NodeId, Producer)> =
+                buf.producers.iter().map(|(&n, &p)| (n, p)).collect();
+            let (name, space, device, bytes) = (
+                buf.name.clone(),
+                buf.space.clone(),
+                buf.device.clone(),
+                buf.bytes,
+            );
+            for (from, producer) in producers {
+                if let Some(l) = self.carried_loop(from, to, producer.pass) {
+                    let edge = CarriedEdge {
+                        from,
+                        to,
+                        buffer: name.clone(),
+                        space: space.clone(),
+                        device: device.clone(),
+                        buffer_bytes: bytes,
+                    };
+                    let found = self.carried.entry(l).or_default();
+                    found.entry((from, to, key)).or_insert(edge);
+                    continue;
+                }
                 if from == to {
                     continue;
                 }
-                assert!(
-                    from < to,
-                    "an edge of the program graph of `{}` goes back, from node {from} to node {to}",
-                    self.function
-                );
+                if from > to {
+                    assert!(
+                        self.cursor.is_some(),
+                        "an edge of the program graph of `{}` goes back, from node {from} to \
+                         node {to}",
+                        self.function
+                    );
+                    self.refuse("a later pass of a loop reads bytes from a step after it");
+                    return;
+                }
                 let edge = GraphEdge {
                     from,
                     to,
-                    buffer: buf.name.clone(),
-                    space: buf.space.clone(),
-                    device: buf.device.clone(),
-                    buffer_bytes: buf.bytes,
-                    may: producer_may || may,
+                    buffer: name.clone(),
+                    space: space.clone(),
+                    device: device.clone(),
+                    buffer_bytes: bytes,
+                    may: producer.may || may || read_may,
                 };
-                let may = edge.may;
-                self.edges
-                    .entry((from, to, b))
-                    .and_modify(|e| e.may = e.may && may)
-                    .or_insert(edge);
+                if self.cursor.is_some() {
+                    // An edge that only a later pass makes does not happen in every pass.
+                    self.edges
+                        .entry((from, to, key))
+                        .or_insert(GraphEdge { may: true, ..edge });
+                } else {
+                    let may = edge.may;
+                    self.edges
+                        .entry((from, to, key))
+                        .and_modify(|e| e.may = e.may && may)
+                        .or_insert(edge);
+                }
             }
         }
     }
@@ -405,20 +588,21 @@ impl Walk<'_, '_> {
     /// The node `node` writes into `b`. Unless the write replaces a value that nobody could
     /// read, the bytes from before stay: a write may change only some of the elements.
     fn write(&mut self, b: BufferId, node: NodeId, may: bool) {
+        let pass = self.pass;
         let buf = self.buffer_mut(b);
         buf.written = true;
         let fresh = matches!(buf.origin, Some((Origin::Alloc { uninit: true }, false)));
         if !may && fresh && buf.producers.is_empty() {
             buf.origin = None;
         } else {
-            for producer_may in buf.producers.values_mut() {
-                *producer_may = true;
+            for producer in buf.producers.values_mut() {
+                producer.may = true;
             }
             if let Some((_, origin_may)) = &mut buf.origin {
                 *origin_may = true;
             }
         }
-        buf.producers.insert(node, may);
+        buf.producers.insert(node, Producer { may, pass });
     }
 
     fn stmts(&mut self, stmts: &[Statement]) {
@@ -483,14 +667,18 @@ impl Walk<'_, '_> {
             }
             Statement::Loop(l) => self.host_loop(&l.body, None, false, l.span),
             Statement::Break(_) => {
-                if let Some(frame) = self.frames.last_mut() {
-                    frame.breaks.push(self.state.clone());
+                if self.reachable {
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.breaks.push(self.state.clone());
+                    }
                 }
                 self.reachable = false;
             }
             Statement::Continue(_) => {
-                if let Some(frame) = self.frames.last_mut() {
-                    frame.continues.push(self.state.clone());
+                if self.reachable {
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.continues.push(self.state.clone());
+                    }
                 }
                 self.reachable = false;
             }
@@ -512,10 +700,10 @@ impl Walk<'_, '_> {
             return;
         };
         let bufs: BTreeSet<BufferId> = if !v.reads.is_empty() {
-            v.reads.iter().map(|&(_, b)| b).collect()
+            v.reads.iter().map(|&(_, b, _)| b).collect()
         } else if let Some(node) = v.made_by {
             let b = self.new_buffer(name, &placed, span);
-            self.buffer_mut(b).producers.insert(node, false);
+            self.produce(b, node);
             BTreeSet::from([b])
         } else {
             match self.made_without_inputs(init, name, &placed, span) {
@@ -523,13 +711,35 @@ impl Walk<'_, '_> {
                 None => return,
             }
         };
-        // A buffer that this statement made takes the name of its variable.
-        for &b in &bufs {
-            if b >= first_new {
-                self.buffer_mut(b).name = name.to_string();
+        // A buffer that this statement made takes the name of its variable. So does a buffer
+        // between two hops of a `transfer` from a host tensor, which has no name.
+        for b in first_new..self.next_buffer {
+            if let Some(buf) = self.state.buffers.get(&b) {
+                if bufs.contains(&b) || buf.name.is_empty() {
+                    self.name_buffer(b, name);
+                }
             }
         }
         self.state.vars.insert(local, bufs);
+    }
+
+    /// Gives the buffer `b` the name `name`. An edge made before, while `b` had no name, takes
+    /// the name too.
+    fn name_buffer(&mut self, b: BufferId, name: &str) {
+        self.buffer_mut(b).name = name.to_string();
+        let key = self.canon(b);
+        for ((_, _, eb), e) in self.edges.iter_mut() {
+            if *eb == key && e.buffer.is_empty() {
+                e.buffer = name.to_string();
+            }
+        }
+        for found in self.carried.values_mut() {
+            for ((_, _, cb), c) in found.iter_mut() {
+                if *cb == key && c.buffer.is_empty() {
+                    c.buffer = name.to_string();
+                }
+            }
+        }
     }
 
     /// A placed value that reads no placed tensor: a tensor that the program makes, or what a
@@ -559,7 +769,7 @@ impl Walk<'_, '_> {
                 n.callee = Some(callee);
                 n.topology = Some(topology);
             });
-            self.buffer_mut(b).producers.insert(node, false);
+            self.produce(b, node);
         }
         Some(b)
     }
@@ -580,16 +790,18 @@ impl Walk<'_, '_> {
                 // A call or a region that makes the returned value directly.
                 if let Some(placed) = self.tc.placed_local_of(&self.return_type) {
                     let b = self.new_buffer("", &placed, span);
-                    self.buffer_mut(b).producers.insert(node, false);
-                    reads.push((None, b));
+                    self.produce(b, node);
+                    reads.push((None, b, false));
+                }
+            }
+            for b in first_new..self.next_buffer {
+                if let Some(buf) = self.state.buffers.get(&b) {
+                    if reads.iter().any(|r| r.1 == b) || buf.name.is_empty() {
+                        self.name_buffer(b, "return");
+                    }
                 }
             }
             if !reads.is_empty() {
-                for &(_, b) in &reads {
-                    if b >= first_new {
-                        self.buffer_mut(b).name = "return".to_string();
-                    }
-                }
                 self.make_origins(&reads);
                 let buf = &self.state.buffers[&reads[0].1];
                 let (space, device) = (buf.space.clone(), buf.device.clone());
@@ -600,11 +812,50 @@ impl Walk<'_, '_> {
                 self.link(node, &reads, false);
             }
         }
-        self.exits.push(self.state.clone());
+        if self.reachable {
+            let exit = self.canonical(self.state.clone());
+            self.exits.push(exit);
+        }
         self.reachable = false;
     }
 
-    /// Whether `e` names a variable that holds a placed tensor.
+    /// What the call `c` gives back.
+    fn call_result(&self, c: &FunctionCallExpr) -> CallResult {
+        let name = c.name.as_ref();
+        if name.starts_with("Tensor") {
+            // The type that a `Tensor<..>::uninit()` makes is written on the call.
+            let written = c
+                .type_args
+                .as_ref()
+                .and_then(|a| a.first())
+                .cloned()
+                .or_else(|| {
+                    let (ty, _) = name.rsplit_once("::")?;
+                    ty.contains('<').then(|| self.tc.parse_ty_str(ty))
+                });
+            return match written.and_then(|t| self.tc.placed_local_of(&t)) {
+                Some(placed) => CallResult::Placed {
+                    placed,
+                    alloc: Some(name.ends_with("uninit")),
+                },
+                None => CallResult::NotPlaced,
+            };
+        }
+        match self.tc.resolve_callee_ref_signature(name) {
+            Some((_, ret)) if !ret.has_generic_params() && !matches!(ret, Type::Unknown) => {
+                match self.tc.placed_local_of(&ret) {
+                    Some(placed) => CallResult::Placed {
+                        placed,
+                        alloc: None,
+                    },
+                    None => CallResult::NotPlaced,
+                }
+            }
+            _ => CallResult::Unknown,
+        }
+    }
+
+    /// Whether `e` names a variable that holds a placed tensor, or makes a placed tensor.
     fn mentions_placed(&self, e: &Expr) -> bool {
         let mut found = false;
         crate::syntax::expr::visit_expr(e, &mut |x| match x {
@@ -613,6 +864,10 @@ impl Walk<'_, '_> {
                     Some(l) => self.placed(l).is_some() || self.state.vars.contains_key(&l),
                     None => self.placed_names.contains(id.name.as_ref()),
                 };
+            }
+            Expr::Transfer(_) | Expr::SpawnOn(_) => found = true,
+            Expr::FunctionCall(c) => {
+                found |= matches!(self.call_result(c), CallResult::Placed { .. });
             }
             Expr::MacroCall(_) => found |= !self.placed_names.is_empty(),
             _ => {}
@@ -626,7 +881,7 @@ impl Walk<'_, '_> {
             Expr::Identifier(id) => match id.local {
                 Some(l) => match self.state.vars.get(&l) {
                     Some(bufs) => Value {
-                        reads: bufs.iter().map(|&b| (Some(l), b)).collect(),
+                        reads: bufs.iter().map(|&b| (Some(l), b, bufs.len() > 1)).collect(),
                         made_by: None,
                     },
                     None => {
@@ -772,7 +1027,7 @@ impl Walk<'_, '_> {
             .filter(|(_, r)| *r)
             .map(|(s, _)| s.clone())
             .collect();
-        match merge_all(reached) {
+        match self.join(reached) {
             Some(s) => {
                 self.state = s;
                 self.reachable = true;
@@ -784,43 +1039,61 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// A host `for` (with `is_for`) or `loop`. The body is walked once, so the edges stay a
-    /// DAG. A buffer that one pass writes and a later pass reads is listed in `carried`.
+    /// A host `for` (with `is_for`) or `loop`. The first pass makes the nodes and the edges,
+    /// so the edges stay a DAG. Later passes make no node: they find the bytes that a pass
+    /// reads from an earlier pass, which are the loop's carried edges.
     fn host_loop(&mut self, body: &[Statement], trip: Option<u64>, is_for: bool, span: Span) {
-        let id = self.loops.len();
-        self.loops.push(GraphLoop {
-            parent: self.frames.last().map(|f| f.id),
-            trip_count: trip,
-            line: span.line,
-            column: span.column,
-            carried: Vec::new(),
-        });
+        let id = match &mut self.cursor {
+            Some(c) => {
+                c.host_loop += 1;
+                c.host_loop - 1
+            }
+            None => {
+                self.loops.push(GraphLoop {
+                    parent: self.frames.last().map(|f| f.id),
+                    trip_count: trip,
+                    line: span.line,
+                    column: span.column,
+                    carried: Vec::new(),
+                });
+                self.loops.len() - 1
+            }
+        };
         let before = self.state.clone();
         let reachable_before = self.reachable;
-        self.frames.push(LoopFrame {
-            id,
-            reads: Vec::new(),
-            breaks: Vec::new(),
-            continues: Vec::new(),
-        });
-        self.stmts(body);
-        let frame = self.frames.pop().expect("the loop pushed a frame");
-        let mut pass_ends = frame.continues;
-        if self.reachable {
-            pass_ends.push(self.state.clone());
+        let (site_start, buffer_start) = (self.sites.len(), self.buffer_sites.len());
+        let (pass_end, mut breaks) = self.loop_pass(id, body, None);
+        if self.cursor.is_none() {
+            let span = LoopSpan {
+                site_start,
+                site_end: self.sites.len(),
+                buffer_start,
+                buffer_end: self.buffer_sites.len(),
+                loops_end: self.loops.len(),
+            };
+            self.loop_spans.insert(id, span);
         }
-        let pass_end = merge_all(pass_ends);
-        if let (Some(end), false) = (&pass_end, matches!(trip, Some(0) | Some(1))) {
-            self.carried(id, &frame.reads, end);
-        }
-        let mut exits = frame.breaks;
-        if is_for {
-            exits.extend(pass_end);
-            if trip.is_none_or(|n| n == 0) {
-                exits.push(before.clone());
+        let mut later_end = None;
+        if !matches!(trip, Some(0) | Some(1)) {
+            if let Some(first) = pass_end.clone() {
+                let (end, more_breaks) = self.later_passes(id, body, first);
+                later_end = end;
+                breaks.extend(more_breaks);
             }
         }
-        match merge_all(exits) {
+        // A loop that makes a known number of passes, two or more, ends after a later pass.
+        let exits = match (trip, is_for) {
+            (Some(0), _) => vec![before.clone()],
+            (_, false) => breaks,
+            (Some(1), true) => breaks.into_iter().chain(pass_end).collect(),
+            (Some(_), true) => breaks.into_iter().chain(later_end).collect(),
+            (None, true) => (breaks.into_iter())
+                .chain(pass_end)
+                .chain(later_end)
+                .chain([before.clone()])
+                .collect(),
+        };
+        match self.join(exits) {
             Some(s) => {
                 self.state = s;
                 self.reachable = reachable_before;
@@ -832,45 +1105,159 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// The reads of the loop `id` that the next pass makes from bytes that this pass
-    /// produced.
-    fn carried(&mut self, id: usize, reads: &[(NodeId, Option<LocalId>, BufferId)], end: &State) {
-        let mut found: BTreeMap<(NodeId, NodeId, BufferId), CarriedEdge> = BTreeMap::new();
-        for &(to, via, b) in reads {
-            let next: BTreeSet<BufferId> = via
-                .and_then(|l| end.vars.get(&l).cloned())
-                .unwrap_or_else(|| BTreeSet::from([b]));
-            for nb in next {
-                let Some(buf) = end.buffers.get(&nb) else {
-                    continue;
-                };
-                for &from in buf.producers.keys() {
-                    if from >= to && self.in_loop(from, id) {
-                        found.entry((from, to, nb)).or_insert_with(|| CarriedEdge {
-                            from,
-                            to,
-                            buffer: buf.name.clone(),
-                            space: buf.space.clone(),
-                            device: buf.device.clone(),
-                            buffer_bytes: buf.bytes,
-                        });
-                    }
-                }
-            }
+    /// One pass of the loop `id`. Gives the state at the end of the pass, if the pass can
+    /// end, and the states at each `break`.
+    fn loop_pass(
+        &mut self,
+        id: usize,
+        body: &[Statement],
+        later_pass: Option<u32>,
+    ) -> (Option<State>, Vec<State>) {
+        self.frames.push(LoopFrame {
+            id,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+            later_pass,
+        });
+        self.stmts(body);
+        let frame = self.frames.pop().expect("the loop pushed a frame");
+        let mut ends = frame.continues;
+        if self.reachable {
+            ends.push(self.state.clone());
         }
-        self.loops[id].carried = found.into_values().collect();
+        (self.join(ends), frame.breaks)
     }
 
-    /// Whether the node `n` is inside the loop `id`, directly or in a loop inside it.
-    fn in_loop(&self, n: NodeId, id: usize) -> bool {
-        let mut at = self.nodes[n].loop_id;
-        while let Some(l) = at {
-            if l == id {
-                return true;
+    /// Walks the loop `id` again from the end of its first pass, until the state at the start
+    /// of a pass stops changing. Gives the join of the states where the later passes end, and
+    /// the states at each `break`.
+    fn later_passes(
+        &mut self,
+        id: usize,
+        body: &[Statement],
+        first: State,
+    ) -> (Option<State>, Vec<State>) {
+        let Some(&span) = self.loop_spans.get(&id) else {
+            self.refuse("a later pass of a loop does not match the first pass");
+            return (None, Vec::new());
+        };
+        let outer = self.cursor;
+        let mut start = self.settle(self.canonical(first));
+        let mut later_end: Option<State> = None;
+        let mut breaks = Vec::new();
+        for passes in 0.. {
+            if self.refusal.is_some() {
+                break;
             }
-            at = self.loops[l].parent;
+            if passes == MAX_LOOP_PASSES {
+                self.refuse(format!(
+                    "a host loop needs more than {MAX_LOOP_PASSES} passes to show what it carries"
+                ));
+                break;
+            }
+            self.cursor = Some(Cursor {
+                site: span.site_start,
+                buffer: span.buffer_start,
+                host_loop: id + 1,
+            });
+            self.pass += 1;
+            self.state = start.clone();
+            self.reachable = true;
+            let (end, more_breaks) = self.loop_pass(id, body, Some(self.pass));
+            breaks.extend(more_breaks.into_iter().map(|s| self.canonical(s)));
+            let Some(end) = end else {
+                break;
+            };
+            let end = self.settle(self.canonical(end));
+            later_end = self.join(later_end.into_iter().chain([end.clone()]).collect());
+            let next = self.join(vec![start.clone(), end]).expect("two states");
+            let next = self.settle(next);
+            if next == start {
+                break;
+            }
+            start = next;
         }
-        false
+        self.cursor = outer.map(|_| Cursor {
+            site: span.site_end,
+            buffer: span.buffer_end,
+            host_loop: span.loops_end,
+        });
+        (later_end, breaks)
+    }
+
+    /// Gives each buffer of a later pass the id of the buffer that the first pass made at the
+    /// same place. A buffer that no variable names is dropped. When a variable still names the
+    /// buffer of an earlier pass, the two become one buffer with the producers of both.
+    fn canonical(&self, mut s: State) -> State {
+        if !s.buffers.keys().any(|b| self.canonical_of.contains_key(b)) {
+            return s;
+        }
+        let named: BTreeSet<BufferId> = s.vars.values().flatten().copied().collect();
+        for bufs in s.vars.values_mut() {
+            *bufs = bufs.iter().map(|&b| self.canon(b)).collect();
+        }
+        let later: Vec<BufferId> = (s.buffers.keys().copied())
+            .filter(|b| self.canonical_of.contains_key(b))
+            .collect();
+        let mut live = BTreeSet::new();
+        for b in later {
+            let buf = s.buffers.remove(&b).expect("listed above");
+            if !named.contains(&b) {
+                continue;
+            }
+            let first = self.canon(b);
+            let joined = match s.buffers.remove(&first) {
+                Some(old) if named.contains(&first) || live.contains(&first) => {
+                    merge_buffer(&old, &buf)
+                }
+                _ => buf,
+            };
+            live.insert(first);
+            s.buffers.insert(first, joined);
+        }
+        s
+    }
+
+    /// Marks each producer from the current pass of the loop around this one, or from before
+    /// it, with one walk number. Then two states compare equal when they say the same.
+    fn settle(&self, mut s: State) -> State {
+        let floor = self
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| f.later_pass)
+            .unwrap_or(0);
+        for buf in s.buffers.values_mut() {
+            for p in buf.producers.values_mut() {
+                p.pass = p.pass.min(floor);
+            }
+        }
+        s
+    }
+
+    /// A buffer whose first value has a node already says so as a producer. Without this, a
+    /// path that read the first value and a path that did not would look different.
+    fn normalize(&self, s: &mut State) {
+        let pass = self.pass;
+        for (&b, buf) in s.buffers.iter_mut() {
+            let Some((_, may)) = buf.origin else {
+                continue;
+            };
+            let Some(&node) = self.origin_nodes.get(&self.canon(b)) else {
+                continue;
+            };
+            buf.origin = None;
+            let entry = buf.producers.entry(node).or_insert(Producer { may, pass });
+            entry.may = entry.may && may;
+        }
+    }
+
+    /// Joins the states of several paths that meet. `None` when no path is given.
+    fn join(&self, mut states: Vec<State>) -> Option<State> {
+        for s in &mut states {
+            self.normalize(s);
+        }
+        merge_all(states)
     }
 
     /// One hop of a `transfer` on the host.
@@ -899,7 +1286,7 @@ impl Walk<'_, '_> {
         let name = source
             .reads
             .first()
-            .map(|&(_, b)| self.state.buffers[&b].name.clone())
+            .map(|&(_, b, _)| self.state.buffers[&b].name.clone())
             .unwrap_or_default();
         self.make_origins(&source.reads);
         let topology = t.device.as_ref().map(|d| d.display_name());
@@ -911,9 +1298,9 @@ impl Walk<'_, '_> {
         });
         self.link(node, &source.reads, false);
         let b = self.new_buffer(&name, &placed, t.span);
-        self.buffer_mut(b).producers.insert(node, false);
+        self.produce(b, node);
         Value {
-            reads: vec![(None, b)],
+            reads: vec![(None, b, false)],
             made_by: Some(node),
         }
     }
@@ -931,8 +1318,9 @@ impl Walk<'_, '_> {
         owned
     }
 
-    /// A call on the host. It is a node when it reads or changes a placed tensor.
+    /// A call on the host. It is a node when it reads, changes or returns a placed tensor.
     fn call(&mut self, c: &FunctionCallExpr) -> Value {
+        let result = self.call_result(c);
         let mut reads = Vec::new();
         let mut changed = Vec::new();
         for a in &c.args {
@@ -959,7 +1347,25 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        if reads.is_empty() && changed.is_empty() {
+        let no_inputs = reads.is_empty() && changed.is_empty();
+        let gives = match result {
+            // A `Tensor` constructor makes a buffer that no step produced yet.
+            CallResult::Placed {
+                placed,
+                alloc: Some(uninit),
+            } if no_inputs => {
+                let b = self.new_buffer("", &placed, c.span);
+                self.buffer_mut(b).origin = Some((Origin::Alloc { uninit }, false));
+                return Value {
+                    reads: vec![(None, b, false)],
+                    made_by: None,
+                };
+            }
+            CallResult::Placed { placed, .. } => Some(Some(placed)),
+            CallResult::NotPlaced => Some(None),
+            CallResult::Unknown => None,
+        };
+        if no_inputs && !matches!(gives, Some(Some(_))) {
             return Value::default();
         }
         self.make_origins(&reads);
@@ -973,12 +1379,25 @@ impl Walk<'_, '_> {
         self.link(node, &reads, false);
         // A call that borrows a tensor with `&mut` may read it, and may write it.
         self.link(node, &changed, true);
-        for &(_, b) in &changed {
+        for &(_, b, _) in &changed {
             self.write(b, node, true);
         }
-        Value {
-            reads: Vec::new(),
-            made_by: Some(node),
+        match gives {
+            Some(Some(placed)) => {
+                let b = self.new_buffer("", &placed, c.span);
+                self.produce(b, node);
+                Value {
+                    reads: vec![(None, b, false)],
+                    made_by: Some(node),
+                }
+            }
+            Some(None) => Value::default(),
+            // The graph cannot tell whether the call gives a placed tensor. A use of the result
+            // that needs to know gives up.
+            None => Value {
+                reads: Vec::new(),
+                made_by: Some(node),
+            },
         }
     }
 
@@ -999,10 +1418,20 @@ impl Walk<'_, '_> {
         }
         let mut region = RegionUse::default();
         self.region_stmts(&s.stmts, &mut region);
-        if let Some(r) = &s.ret {
+        // `let t = spawn on(..) { ..; x }` hands out `x`, a tensor from outside the region.
+        // Handing it out reads none of its bytes.
+        let handle = match s.ret.as_deref() {
+            Some(Expr::Identifier(id)) => id
+                .local
+                .and_then(|l| self.state.vars.get(&l).map(|bufs| (l, bufs.clone()))),
+            _ => None,
+        };
+        if let (Some(r), None) = (&s.ret, &handle) {
             self.region_expr(r, &mut region);
         }
-        let reads: Vec<(Option<LocalId>, BufferId)> = region.reads.iter().copied().collect();
+        let reads: Vec<Read> = (region.reads.iter())
+            .map(|(&(via, b), &may)| (via, b, may))
+            .collect();
         self.make_origins(&reads);
         let topology = if s.top == Topology::Current {
             self.tc.active_topology.display_name()
@@ -1019,14 +1448,11 @@ impl Walk<'_, '_> {
         for (&b, &may) in &region.writes {
             self.write(b, node, may);
         }
-        // `let t = spawn on(..) { ..; x }` hands out `x`, a tensor from outside the region.
-        if let Some(Expr::Identifier(id)) = s.ret.as_deref() {
-            if let Some(bufs) = id.local.and_then(|l| self.state.vars.get(&l)) {
-                return Value {
-                    reads: bufs.iter().map(|&b| (id.local, b)).collect(),
-                    made_by: None,
-                };
-            }
+        if let Some((l, bufs)) = handle {
+            return Value {
+                reads: bufs.iter().map(|&b| (Some(l), b, bufs.len() > 1)).collect(),
+                made_by: None,
+            };
         }
         Value {
             reads: Vec::new(),
@@ -1044,10 +1470,37 @@ impl Walk<'_, '_> {
             .cloned()
     }
 
+    /// `id` names no buffer from outside the region. Gives up when it is still a placed
+    /// variable from outside the region: the graph did not see where it got its value.
+    fn refuse_unseen(&mut self, id: &IdentifierExpr, region: &RegionUse) {
+        match id.local {
+            None => {
+                if self.placed_names.contains(id.name.as_ref()) {
+                    self.refuse(format!(
+                        "a use of the placed variable `{}` has no local ID",
+                        id.name
+                    ));
+                }
+            }
+            Some(l) => {
+                if self.placed(l).is_some() && !region.locals.contains(&l) {
+                    self.refuse(format!(
+                        "the placed variable `{}` in a `spawn` region gets its value where the \
+                         graph cannot see it",
+                        id.name
+                    ));
+                }
+            }
+        }
+    }
+
     fn region_stmts(&mut self, stmts: &[Statement], region: &mut RegionUse) {
         for s in stmts {
             match s {
                 Statement::LetDecl(l) => {
+                    if let Some(local) = l.local {
+                        region.locals.insert(local);
+                    }
                     let is_view = self.tc.borrow.view_owners_by_let.contains_key(&l.span)
                         || matches!(
                             crate::syntax::bare_unsafe_value(&l.expr),
@@ -1059,20 +1512,18 @@ impl Walk<'_, '_> {
                     }
                     // A view reads nothing when it is made. A later use of it reads, or
                     // writes, each buffer it may be part of.
-                    let mut owners = BTreeSet::new();
-                    crate::syntax::expr::visit_expr(&l.expr, &mut |x| {
-                        if let Expr::Identifier(id) = x {
-                            if let Some(bufs) = self.region_names(id, region) {
-                                owners.extend(bufs);
+                    match self.view_owners(&l.expr, region) {
+                        None => self.refuse(
+                            "a view inside a `spawn` region has a shape that the graph cannot \
+                             follow",
+                        ),
+                        Some(owners) if owners.is_empty() => {}
+                        Some(owners) => match l.local {
+                            Some(local) => {
+                                region.views.insert(local, owners);
                             }
-                        }
-                    });
-                    if owners.is_empty() {
-                        self.region_expr(&l.expr, region);
-                    } else if let Some(local) = l.local {
-                        region.views.insert(local, owners);
-                    } else {
-                        self.refuse("a view inside a `spawn` region has no local ID");
+                            None => self.refuse("a view inside a `spawn` region has no local ID"),
+                        },
                     }
                 }
                 Statement::Assign(a) => {
@@ -1118,6 +1569,60 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// The buffers from outside the region that the view `e` may be part of: the buffers of
+    /// the variable at its base. The conditions and the indices in it are reads. `None` when
+    /// the view has a shape that the graph does not follow.
+    fn view_owners(&mut self, e: &Expr, region: &mut RegionUse) -> Option<BTreeSet<BufferId>> {
+        match e {
+            Expr::Identifier(id) => match self.region_names(id, region) {
+                Some(bufs) => Some(bufs),
+                None => {
+                    self.refuse_unseen(id, region);
+                    Some(BTreeSet::new())
+                }
+            },
+            Expr::Borrow(b) => self.view_owners(&b.expr, region),
+            Expr::IndexAccess(ix) => {
+                self.region_expr(&ix.index, region);
+                self.view_owners(&ix.base, region)
+            }
+            Expr::UnsafeBlock(u) if u.task.is_none() => {
+                self.region_stmts(&u.stmts, region);
+                match &u.ret {
+                    Some(r) => self.view_owners(r, region),
+                    None => Some(BTreeSet::new()),
+                }
+            }
+            Expr::If(i) => {
+                self.region_expr(&i.cond, region);
+                let condition = u32::from(!i.is_comptime);
+                region.depth += condition;
+                let mut owners = Some(BTreeSet::new());
+                for arm in std::iter::once(&i.then_block[..]).chain(i.else_block.as_deref()) {
+                    match arm.split_last() {
+                        Some((Statement::ExprStmt(tail), rest)) if !tail.has_semi => {
+                            self.region_stmts(rest, region);
+                            match (self.view_owners(&tail.expr, region), &mut owners) {
+                                (Some(found), Some(all)) => all.extend(found),
+                                _ => owners = None,
+                            }
+                        }
+                        _ => self.region_stmts(arm, region),
+                    }
+                }
+                region.depth -= condition;
+                owners
+            }
+            other => {
+                if self.mentions_placed(other) {
+                    return None;
+                }
+                self.region_expr(other, region);
+                Some(BTreeSet::new())
+            }
+        }
+    }
+
     /// The left side of an assignment inside a region. `also_reads` is true for `+=` and the
     /// like, which read the element before they write it.
     fn region_target(&mut self, lhs: &Expr, also_reads: bool, region: &mut RegionUse) {
@@ -1126,34 +1631,46 @@ impl Walk<'_, '_> {
             self.region_expr(&ix.index, region);
             base = &ix.base;
         }
-        let bufs = match base {
-            Expr::Identifier(id) => self.region_names(id, region),
-            other => {
-                if self.mentions_placed(other) {
-                    self.refuse(
-                        "a `spawn` region writes a placed tensor through a field or a pointer",
-                    );
-                }
-                None
+        let Expr::Identifier(id) = base else {
+            if self.mentions_placed(base) {
+                self.refuse("a `spawn` region writes a placed tensor through a field or a pointer");
             }
+            return;
         };
-        let Some(bufs) = bufs else {
+        let Some(bufs) = self.region_names(id, region) else {
+            self.refuse_unseen(id, region);
             return;
         };
         if std::ptr::eq(base, lhs) {
             self.refuse("a `spawn` region gives a new value to a whole placed variable");
             return;
         }
-        let Expr::Identifier(id) = base else {
-            unreachable!("only a variable names buffers")
-        };
         let may = region.depth > 0 || bufs.len() > 1;
-        for b in bufs {
+        for &b in &bufs {
             if also_reads {
-                region.reads.insert((id.local, b));
+                region.read(id.local, b, bufs.len() > 1);
             }
             let entry = region.writes.entry(b).or_insert(may);
             *entry = *entry && may;
+        }
+    }
+
+    /// The arguments of a call inside a region. A call that borrows a tensor with `&mut` may
+    /// read and write it.
+    fn region_call_args(&mut self, args: &[Expr], region: &mut RegionUse) {
+        for a in args {
+            match a {
+                Expr::Borrow(b) if b.is_mut => self.region_target_of_borrow(&b.expr, region),
+                Expr::Identifier(id)
+                    if id
+                        .local
+                        .and_then(|l| self.placed(l))
+                        .is_some_and(|p| p.mut_ref) =>
+                {
+                    self.region_target_of_borrow(a, region)
+                }
+                _ => self.region_expr(a, region),
+            }
         }
     }
 
@@ -1163,22 +1680,17 @@ impl Walk<'_, '_> {
             Expr::Identifier(id) => {
                 match self.region_names(id, region) {
                     Some(bufs) => {
-                        for b in bufs {
-                            region.reads.insert((id.local, b));
+                        for &b in &bufs {
+                            region.read(id.local, b, bufs.len() > 1);
                         }
                     }
-                    None => {
-                        if id.local.is_none() && self.placed_names.contains(id.name.as_ref()) {
-                            self.refuse(format!(
-                                "a use of the placed variable `{}` has no local ID",
-                                id.name
-                            ));
-                        }
-                    }
+                    None => self.refuse_unseen(id, region),
                 }
                 false
             }
             Expr::Transfer(t) => {
+                // The inner hops of a multi-hop `transfer` come first.
+                self.region_expr(&t.expr, region);
                 match t.route_index {
                     Some(index) => {
                         if self.owns_route(index) {
@@ -1190,7 +1702,7 @@ impl Walk<'_, '_> {
                         t.span.line
                     )),
                 }
-                true
+                false
             }
             Expr::SpawnOn(_) => {
                 self.refuse("a `spawn` region holds another `spawn` region");
@@ -1198,12 +1710,14 @@ impl Walk<'_, '_> {
             }
             Expr::If(i) => {
                 self.region_expr(&i.cond, region);
-                region.depth += 1;
+                // The checker emptied the arm of an `if comptime` that it did not keep.
+                let condition = u32::from(!i.is_comptime);
+                region.depth += condition;
                 self.region_stmts(&i.then_block, region);
                 if let Some(b) = &i.else_block {
                     self.region_stmts(b, region);
                 }
-                region.depth -= 1;
+                region.depth -= condition;
                 false
             }
             Expr::Match(m) => {
@@ -1223,31 +1737,18 @@ impl Walk<'_, '_> {
                 false
             }
             Expr::FunctionCall(c) => {
-                for a in &c.args {
-                    match a {
-                        // A call that borrows a tensor with `&mut` may read and write it.
-                        Expr::Borrow(b) if b.is_mut => {
-                            self.region_target_of_borrow(&b.expr, region)
-                        }
-                        Expr::Identifier(id)
-                            if id
-                                .local
-                                .and_then(|l| self.placed(l))
-                                .is_some_and(|p| p.mut_ref) =>
-                        {
-                            self.region_target_of_borrow(a, region)
-                        }
-                        _ => self.region_expr(a, region),
-                    }
-                }
+                self.region_call_args(&c.args, region);
                 false
             }
             Expr::MethodCall(m) => {
                 // A method may change the tensor it is called on, so it may write it too.
                 self.region_target_of_borrow(&m.base, region);
-                for a in &m.args {
-                    self.region_expr(a, region);
-                }
+                self.region_call_args(&m.args, region);
+                false
+            }
+            Expr::IndirectCall(c) => {
+                self.region_expr(&c.callee, region);
+                self.region_call_args(&c.args, region);
                 false
             }
             Expr::Closure(_)
@@ -1275,10 +1776,19 @@ impl Walk<'_, '_> {
         while let Expr::IndexAccess(ix) = base {
             base = &ix.base;
         }
-        if let Expr::Identifier(id) = base {
-            if let Some(bufs) = self.region_names(id, region) {
-                for b in bufs {
-                    region.writes.entry(b).or_insert(true);
+        match base {
+            Expr::Identifier(id) => {
+                if let Some(bufs) = self.region_names(id, region) {
+                    for b in bufs {
+                        region.writes.entry(b).or_insert(true);
+                    }
+                }
+            }
+            other => {
+                if self.mentions_placed(other) {
+                    self.refuse(
+                        "a `spawn` region may change a placed tensor through a field or a pointer",
+                    );
                 }
             }
         }
@@ -1286,6 +1796,9 @@ impl Walk<'_, '_> {
 
     /// The graph of the function, with no edges when the walk gave up.
     fn finish(mut self) -> FnProgramGraph {
+        for (l, found) in std::mem::take(&mut self.carried) {
+            self.loops[l].carried = found.into_values().collect();
+        }
         // Keep the loops that hold a node, and the loops around them.
         let mut keep = vec![false; self.loops.len()];
         for n in &self.nodes {
@@ -1339,34 +1852,46 @@ fn merge_all(states: Vec<State>) -> Option<State> {
 }
 
 fn merge(a: State, b: State) -> State {
-    let mut out = a.clone();
+    let mut out = a;
     for (local, bufs) in b.vars {
         out.vars.entry(local).or_default().extend(bufs);
     }
     for (id, bb) in b.buffers {
-        let Some(ab) = a.buffers.get(&id) else {
-            out.buffers.insert(id, bb);
-            continue;
+        let joined = match out.buffers.get(&id) {
+            Some(ab) => merge_buffer(ab, &bb),
+            None => bb,
         };
-        let ob = out.buffers.get_mut(&id).expect("copied from `a`");
-        ob.written |= bb.written;
-        for (node, &may) in &bb.producers {
-            ob.producers
-                .entry(*node)
-                .and_modify(|m| *m |= may)
-                .or_insert(true);
-        }
-        for (node, m) in ob.producers.iter_mut() {
-            if !bb.producers.contains_key(node) {
-                *m = true;
-            }
-        }
-        ob.origin = match (ab.origin, bb.origin) {
-            (Some((o, x)), Some((_, y))) => Some((o, x || y)),
-            (Some((o, _)), None) | (None, Some((o, _))) => Some((o, true)),
-            (None, None) => None,
-        };
+        out.buffers.insert(id, joined);
     }
+    out
+}
+
+/// One buffer as two paths that meet see it.
+fn merge_buffer(a: &Buffer, b: &Buffer) -> Buffer {
+    let mut out = a.clone();
+    out.written |= b.written;
+    for (node, p) in &b.producers {
+        out.producers
+            .entry(*node)
+            .and_modify(|q| {
+                q.may |= p.may;
+                q.pass = q.pass.min(p.pass);
+            })
+            .or_insert(Producer {
+                may: true,
+                pass: p.pass,
+            });
+    }
+    for (node, q) in out.producers.iter_mut() {
+        if !b.producers.contains_key(node) {
+            q.may = true;
+        }
+    }
+    out.origin = match (a.origin, b.origin) {
+        (Some((o, x)), Some((_, y))) => Some((o, x || y)),
+        (Some((o, _)), None) | (None, Some((o, _))) => Some((o, true)),
+        (None, None) => None,
+    };
     out
 }
 

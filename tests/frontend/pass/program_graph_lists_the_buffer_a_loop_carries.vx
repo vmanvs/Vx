@@ -6,9 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 // A host loop runs a `spawn` region three times, and each run reads and writes `x`. The
-// program graph walks the loop body once, so its edges stay a DAG: the region reads `x` from
-// the transfer before the loop. The next run of the region reads what the last run wrote. That
-// dependency goes back in the loop body, so the loop lists it in `carried` and not in `edges`.
+// program graph makes the nodes of the loop once, so its edges stay a DAG: the region reads
+// `x` from the transfer before the loop. The next run of the region reads what the last run
+// wrote. That dependency goes back in the loop body, so the loop lists it in `carried` and not
+// in `edges`.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
 // CHECK: "program_graph": [

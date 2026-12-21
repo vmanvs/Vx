@@ -2933,10 +2933,8 @@ impl<'a> TypeChecker<'a> {
         // A lowering's body is part of a `transfer`, not a step of the program. The graph is
         // built also inside a probe, because a generic instance made there is not checked again.
         if self.traffic.build_program_graphs && self.seam.lowering_edge.is_none() {
-            let speculating = std::mem::replace(&mut self.speculating, false);
             let graph = self.build_program_graph(func);
             self.traffic.program_graphs.push(graph);
-            self.speculating = speculating;
         }
         self.traffic.placed_locals = prev_placed_locals;
         self.traffic.placed_without_id = prev_placed_without_id;
