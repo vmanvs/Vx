@@ -1,0 +1,123 @@
+name: Throwaway check of the program graph (Vx#5534 PR 1)
+
+on:
+  push:
+    branches: ['probe/consteval-timing']
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  check:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Locks
+        run: |
+          if grep -rE '(Mutex|RwLock|Condvar|OnceLock|OnceCell|Semaphore|ShardedLock|DashMap|parking_lot|spin::|std::thread::park)' src/; then exit 1; fi
+      - name: Atomics
+        if: always()
+        run: |
+          if grep -rnE '(std::sync::atomic|Atomic(Bool|Ptr|I8|U8|I16|U16|I32|U32|I64|U64|Isize|Usize))' src/ | grep -v 'vx-lint: allow-atomic'; then exit 1; fi
+      - name: Trailing whitespace in changed files
+        if: always()
+        run: |
+          if grep -nE '[[:space:]]+$' src/hir/check/program_graph.rs src/diagnostics_json.rs src/report.rs docs/memory_algebra.md tests/frontend/pass/program_graph_*.vx; then exit 1; fi
+      - name: cargo fmt
+        if: always()
+        run: cargo fmt --all -- --check
+      - name: mdformat
+        if: always()
+        run: |
+          pipx install mdformat
+          mdformat --check docs/ README.md
+      - name: vx-format
+        if: always()
+        run: |
+          cargo build --release --bin vx-format
+          find tests stdlib -name "*.vx" -exec ./target/release/vx-format --check {} +
+      - name: clippy
+        if: always()
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Build
+        id: build
+        if: always()
+        run: |
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+      - name: New fixtures
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -e
+          which FileCheck
+          for f in tests/frontend/pass/program_graph_*.vx; do
+            echo "== $f"
+            target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck "$f"
+          done
+      - name: Print one graph
+        if: always() && steps.build.outcome == 'success'
+        run: target/release/vxc tests/frontend/pass/program_graph_links_a_transfer_to_the_region_that_reads_it.vx --action emit-mlir -o /dev/null --diagnostics-json - | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps([g for g in d["program_graph"] if g["function"]=="main"], indent=1))'
+      - name: Sweep the corpus
+        if: always() && steps.build.outcome == 'success'
+        run: python3 ci-checks/program_graph_sweep.py
+      - name: Determinism (two runs and freeze --verify)
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -e
+          for f in tests/frontend/pass/program_graph_*.vx; do
+            a=$(target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/dev/null || true)
+            b=$(target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json - 2>/dev/null || true)
+            [ "$a" = "$b" ] || { echo "differs: $f"; exit 1; }
+          done
+          python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen --verify
+      - name: cargo test
+        if: always() && steps.build.outcome == 'success'
+        run: cargo test --release --workspace
+
+  sabotage:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Build the solver library
+        run: |
+          cargo build --bin vxc
+          scripts/build_solver_library.sh target/debug/vxc
+      - name: Sabotages
+        run: python3 ci-checks/program_graph_sabotage.py

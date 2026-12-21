@@ -1104,6 +1104,9 @@ pub struct MonoState {
     /// only after its body is checked, so a method that calls itself looks here to avoid
     /// checking its own body again, without end.
     pub being_checked: HashSet<Symbol>,
+    /// The names of the type arguments of each instance whose body is being checked, innermost
+    /// last. The call that chose them checked the levels of their impls for its bounds.
+    pub instance_type_args: Vec<Vec<String>>,
     /// Instances that a `Type::method(..)` call made, such as `f32::from_bits`.
     pub static_method_instances: TrackedSet<Symbol>,
     /// The warnings already given in each generic function's body, keyed by
@@ -1250,6 +1253,20 @@ pub struct TrafficState {
     /// One finished capacity summary per checked function, in check order -- what the
     /// cross-call fold reads after every body is done.
     pub capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// Whether to build the program graph of each function. Only `--diagnostics-json` reads
+    /// it, so other compiles skip the work.
+    pub build_program_graphs: bool,
+    /// The program graph of each checked function, in the order the checks finished.
+    pub program_graphs: Vec<crate::report::FnProgramGraph>,
+    /// The function that recorded each entry of `staging_routes`, at the same index.
+    pub route_functions: Vec<String>,
+    /// The variables of the current function that hold a placed tensor, by local ID. Reset per
+    /// function.
+    pub(crate) placed_locals:
+        HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
+    /// The names of the variables of the current function that hold a placed tensor but have
+    /// no local ID. Reset per function.
+    pub(crate) placed_without_id: HashSet<String>,
 }
 
 /// A resolved call, recorded where the checker resolves it: who is called, from inside which

@@ -1463,6 +1463,7 @@ impl CompilerDriver {
         // Everything that is about the program as a whole rather than one function, before any
         // body is checked. Shared with the parallel pipeline so the two frontends cannot drift.
         checker.errors.file = whole_program_file;
+        checker.traffic.build_program_graphs = self.options.diagnostics_json.is_some();
         checker.check_whole_program_declarations();
         // Each type, trait and constant that a file names, from the bodies as written.
         checker.check_names_reach_their_items(std::iter::once(&*ast).chain(other_asts.values()));
@@ -1635,6 +1636,7 @@ impl CompilerDriver {
                 &checker.traffic.staging_routes,
                 &checker.traffic.resident_sets,
                 &checker.traffic.spawn_regions,
+                &checker.traffic.program_graphs,
                 filename,
                 self.options
                     .machine
@@ -2526,8 +2528,15 @@ impl CompilerDriver {
                 }
             }
             let synth = crate::syntax::Function {
+                locals: Vec::new(),
                 is_unsafe: false,
-                visibility: crate::gid::Visibility::Private,
+                // The level the library gave the function, so that a private one gets internal
+                // linkage and the others stay hidden.
+                visibility: session
+                    .registry
+                    .fn_sigs
+                    .get(&body.name)
+                    .map_or(crate::gid::Visibility::Private, |sig| sig.visibility),
                 exported: body.exported,
                 without_invariant: false,
                 name: body.name.clone(),

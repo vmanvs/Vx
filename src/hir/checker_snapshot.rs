@@ -96,6 +96,7 @@ struct MonoSnapshot {
     closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
     instantiation_depth: u32,
     being_checked: HashSet<Symbol>,
+    instance_type_args: Vec<Vec<String>>,
     static_method_instances: TrackedSetSnapshot<Symbol>,
     warnings_given: HashMap<String, HashSet<crate::diagnostic::WarningKey>>,
     return_provenances: TrackedMapSnapshot<Symbol, crate::hir::provenance::ReturnProvenance>,
@@ -121,6 +122,7 @@ impl MonoSnapshot {
             closure_literal_borrows,
             instantiation_depth,
             being_checked,
+            instance_type_args,
             static_method_instances,
             warnings_given,
             return_provenances,
@@ -150,6 +152,7 @@ impl MonoSnapshot {
             closure_literal_borrows: closure_literal_borrows.clone(),
             instantiation_depth: *instantiation_depth,
             being_checked: being_checked.clone(),
+            instance_type_args: instance_type_args.clone(),
             static_method_instances: static_method_instances
                 .snapshot(before.map(|b| &b.static_method_instances)),
             warnings_given: warnings_given.clone(),
@@ -176,6 +179,7 @@ impl MonoSnapshot {
             closure_literal_borrows,
             instantiation_depth,
             being_checked,
+            instance_type_args,
             static_method_instances,
             warnings_given,
             return_provenances,
@@ -198,6 +202,7 @@ impl MonoSnapshot {
         mono.closure_literal_borrows = closure_literal_borrows;
         mono.instantiation_depth = instantiation_depth;
         mono.being_checked = being_checked;
+        mono.instance_type_args = instance_type_args;
         mono.static_method_instances
             .restore(static_method_instances);
         mono.warnings_given = warnings_given;
@@ -227,6 +232,11 @@ struct TrafficSnapshot {
     tile_holder: Option<String>,
     moved_out: Vec<(String, Vec<u32>, Vec<crate::hir::check::tasks::TaskLevel>)>,
     capacity_summaries: ListSnapshot<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    build_program_graphs: bool,
+    program_graphs: ListSnapshot<crate::report::FnProgramGraph>,
+    route_functions: ListSnapshot<String>,
+    placed_locals: HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
+    placed_without_id: HashSet<String>,
 }
 
 impl TrafficSnapshot {
@@ -248,6 +258,11 @@ impl TrafficSnapshot {
             tile_holder,
             moved_out,
             capacity_summaries,
+            build_program_graphs,
+            program_graphs,
+            route_functions,
+            placed_locals,
+            placed_without_id,
         } = traffic;
         Self {
             staging_routes: ListSnapshot::capture(
@@ -272,6 +287,17 @@ impl TrafficSnapshot {
                 capacity_summaries,
                 before.map(|b| &b.capacity_summaries),
             ),
+            build_program_graphs: *build_program_graphs,
+            program_graphs: ListSnapshot::capture(
+                program_graphs,
+                before.map(|b| &b.program_graphs),
+            ),
+            route_functions: ListSnapshot::capture(
+                route_functions,
+                before.map(|b| &b.route_functions),
+            ),
+            placed_locals: placed_locals.clone(),
+            placed_without_id: placed_without_id.clone(),
         }
     }
 
@@ -293,6 +319,11 @@ impl TrafficSnapshot {
             tile_holder,
             moved_out,
             capacity_summaries,
+            build_program_graphs,
+            program_graphs,
+            route_functions,
+            placed_locals,
+            placed_without_id,
         } = self;
         staging_routes.restore(&mut traffic.staging_routes);
         resident_sets.restore(&mut traffic.resident_sets);
@@ -310,6 +341,11 @@ impl TrafficSnapshot {
         traffic.tile_holder = tile_holder;
         traffic.moved_out = moved_out;
         capacity_summaries.restore(&mut traffic.capacity_summaries);
+        traffic.build_program_graphs = build_program_graphs;
+        program_graphs.restore(&mut traffic.program_graphs);
+        route_functions.restore(&mut traffic.route_functions);
+        traffic.placed_locals = placed_locals;
+        traffic.placed_without_id = placed_without_id;
     }
 }
 
@@ -318,7 +354,7 @@ impl TrafficSnapshot {
 #[derive(Clone)]
 pub(crate) struct CheckerSnapshot {
     worker: crate::session::LocalWorkerState,
-    scopes: Vec<HashMap<crate::symbol::Symbol, (Type, Topology)>>,
+    scopes: Vec<HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>>,
     allow_cross_topology: bool,
     print_borrow_clauses: Option<crate::symbol::Symbol>,
     trusted: Option<std::collections::BTreeSet<crate::hir::check::audit::Trusted>>,
@@ -418,6 +454,8 @@ impl<'a> TypeChecker<'a> {
             // A second check of the code adds the same places again, so the set needs no copy.
             secret_reads: _,
             scopes,
+            // An ID that a probe gave stays taken, so that no two variables get one ID.
+            locals: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -852,6 +890,7 @@ mod tests {
 
         let ident = |name: &str| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.into(),
                 span: Span::default(),
             })
