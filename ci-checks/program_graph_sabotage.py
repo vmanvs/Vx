@@ -138,20 +138,14 @@ SABOTAGES = [
      "                found |= matches!(self.call_result(c), CallResult::Placed { .. });\n",
      "                let _ = c;\n",
      NO_EDGES, ('"function": "call_into_a_field"', 1)),
-    ("a method in a region does not write its `&mut` argument", PG,
-     "                self.region_call_args(&m.args, region);\n",
-     "                for a in &m.args {\n"
-     "                    self.region_expr(a, region);\n"
-     "                }\n",
-     REGION_CALL, ('{"from": 0, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true}', 1)),
-    ("a call through a variable in a region does not write its `&mut` argument", PG,
+    ("a call through a reference in a region does not write its `&mut` argument", PG,
      "                self.region_expr(&c.callee, region);\n"
      "                self.region_call_args(&c.args, region);\n",
      "                self.region_expr(&c.callee, region);\n"
      "                for a in &c.args {\n"
      "                    self.region_expr(a, region);\n"
      "                }\n",
-     REGION_CALL, ('{"from": 0, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true}', 2)),
+     REGION_CALL, ('{"from": 0, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true}', 1)),
     ("handing a tensor out of a region reads it", PG,
      "        if let (Some(r), None) = (&s.ret, &handle) {\n",
      "        if let Some(r) = &s.ret {\n",

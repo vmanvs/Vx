@@ -1753,7 +1753,9 @@ impl Walk<'_, '_> {
                 false
             }
             Expr::MethodCall(m) => {
-                // A method may change the tensor it is called on, so it may write it too.
+                // A method may change the tensor it is called on, so it may write it too. The
+                // checker turns a method of an `impl` into a function call, so only built-in
+                // methods come here.
                 self.region_target_of_borrow(&m.base, region);
                 self.region_call_args(&m.args, region);
                 false
