@@ -507,6 +507,18 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Whether the node `n` is inside the loop `id`, directly or in a loop inside it.
+    fn in_loop(&self, n: NodeId, id: usize) -> bool {
+        let mut at = self.nodes.get(n).and_then(|n| n.loop_id);
+        while let Some(l) = at {
+            if l == id {
+                return true;
+            }
+            at = self.loops[l].parent;
+        }
+        false
+    }
+
     /// The loop whose earlier pass produced the bytes that `to` reads from `from`, when the
     /// walk is in a later pass of that loop.
     fn carried_loop(&self, from: NodeId, to: NodeId, pass: u32) -> Option<usize> {
