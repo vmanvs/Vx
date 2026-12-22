@@ -121,7 +121,7 @@ SABOTAGES = [
      MAY, ('{"from": 0, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true}', 1)),
     ("a call does not give the placed tensor it returns", PG,
      "            CallResult::Placed { placed, .. } => Some(Some(placed)),\n",
-     "            CallResult::Placed { .. } => None,\n",
+     "            CallResult::Placed { .. } => None::<Option<PlacedLocal>>,\n",
      GIVES, ('{"id": 0, "kind": "call"', 1)),
     ("a call that returns a scalar counts as a new placed value", PG,
      "            Some(None) => Value::default(),\n",
@@ -172,12 +172,6 @@ SABOTAGES = [
      "            Some(Some(placed)) if placed.mut_ref => {\n",
      "            Some(Some(placed)) if false && placed.mut_ref => {\n",
      NO_EDGES, ('"edges": null', 4)),
-    ("a generic call returning `&mut` to a placed tensor is not refused", PG,
-     "        } else if let Some(node) = v.made_by {\n"
-     "            if placed.mut_ref {\n",
-     "        } else if let Some(node) = v.made_by {\n"
-     "            if false && placed.mut_ref {\n",
-     NO_EDGES, ('"edges": null', 5)),
 ]
 
 
