@@ -1022,7 +1022,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         self.bind_view(name.as_ref(), *_is_mut, expr, prepared_view, span);
-        if self.view_for(name.as_ref()).is_none() {
+        if !self.borrow.views.contains_key(name.as_ref()) {
             self.check_spawn_capture_moved(expr);
         }
         // A view of a `*const` pointer stays read-only also when another name takes it.
@@ -3401,7 +3401,7 @@ impl<'a> TypeChecker<'a> {
                 in_place = holds_its_buffer && self.writes_in_place(id.name.as_ref(), rhs);
                 self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
                 self.unconsume(id.name.as_ref());
-                self.remove_view(id.name.as_ref());
+                self.borrow.views.remove(id.name.as_ref());
                 self.note_reference_to_a_broadcast(id.name.as_ref(), rhs, &lhs_ty);
                 if !self.speculating {
                     let depth = self.borrow_holder_depth(&id.name);
@@ -4708,16 +4708,6 @@ impl<'a> TypeChecker<'a> {
                 ranges
                     .equal_names
                     .extend(crate::hir::check::range_quantifiers::equal_names(&fact));
-                // `(r == a) || (r == c)` about tensors: each element of `r` is that of `a` or `c`.
-                let type_of_name = |name: &str| self.lookup(name).map(|(t, _)| t);
-                if let Some(range) =
-                    crate::hir::check::element_writes::one_of_any_tensors_as_elements(
-                        &fact,
-                        &type_of_name,
-                    )
-                {
-                    work.push(range);
-                }
                 if let Err(what) = prover.add_constraint(&fact, type_of) {
                     warnings.push(what);
                 }
