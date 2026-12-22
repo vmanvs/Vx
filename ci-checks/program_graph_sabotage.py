@@ -168,6 +168,16 @@ SABOTAGES = [
      "            if *eb == key && e.buffer.is_empty() {\n",
      "            if false && *eb == key && e.buffer.is_empty() {\n",
      GIVES, ('{"from": 5, "to": 6, "buffer": "_back"', 1)),
+    ("a concrete call returning `&mut` to a placed tensor is not refused", PG,
+     "            Some(Some(placed)) if placed.mut_ref => {\n",
+     "            Some(Some(placed)) if false && placed.mut_ref => {\n",
+     NO_EDGES, ('"edges": null', 4)),
+    ("a generic call returning `&mut` to a placed tensor is not refused", PG,
+     "        } else if let Some(node) = v.made_by {\n"
+     "            if placed.mut_ref {\n",
+     "        } else if let Some(node) = v.made_by {\n"
+     "            if false && placed.mut_ref {\n",
+     NO_EDGES, ('"edges": null', 5)),
 ]
 
 
