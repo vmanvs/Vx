@@ -1476,16 +1476,11 @@ pub(crate) fn with_integer_context(
     expected: Option<ElementType>,
     type_of: IntTypeOf,
 ) -> Expr {
-    // Each node is built from its typed children. A clone of the node before the children are
-    // typed would copy the whole tree under it at each level, and take quadratic time on a long
-    // `||`.
     fn typed(e: &Expr, expected: Option<ElementType>, type_of: IntTypeOf) -> Expr {
-        let child = |c: &Expr, ty| Box::new(typed(c, ty, type_of));
-        match e {
+        let mut result = e.clone();
+        match &mut result {
             Expr::Number(n) if n.ty.is_none() && untyped_integer_literal(e) => {
-                let mut n = n.clone();
                 n.ty = expected.or_else(|| literal_default_type(e));
-                Expr::Number(n)
             }
             Expr::BinaryOp(b) => {
                 let own = int_type(e, type_of);
@@ -1494,16 +1489,11 @@ pub(crate) fn with_integer_context(
                         .then(|| expected.clone().or_else(|| literal_default_type(e)))
                         .flatten()
                 });
-                let child_context = ty
-                    .clone()
-                    .or_else(|| (!is_division(&b.op)).then_some(expected).flatten());
-                Expr::BinaryOp(BinaryOpExpr {
-                    lhs: child(&b.lhs, child_context.clone()),
-                    op: b.op.clone(),
-                    rhs: child(&b.rhs, child_context),
-                    span: b.span,
-                    operand_ty: ty,
-                })
+                b.operand_ty = ty.clone();
+                let child_context =
+                    ty.or_else(|| (!is_division(&b.op)).then_some(expected).flatten());
+                *b.lhs = typed(&b.lhs, child_context.clone(), type_of);
+                *b.rhs = typed(&b.rhs, child_context, type_of);
             }
             Expr::RelationalOp(r) => {
                 let ty = r
@@ -1513,42 +1503,31 @@ pub(crate) fn with_integer_context(
                     .or_else(|| int_type(&r.rhs, type_of))
                     .or_else(|| literal_default_type(&r.lhs))
                     .or_else(|| literal_default_type(&r.rhs));
-                Expr::RelationalOp(RelationalOpExpr {
-                    lhs: child(&r.lhs, ty.clone()),
-                    op: r.op.clone(),
-                    rhs: child(&r.rhs, ty),
-                    span: r.span,
-                    operand_ty: r.operand_ty.clone(),
-                })
+                *r.lhs = typed(&r.lhs, ty.clone(), type_of);
+                *r.rhs = typed(&r.rhs, ty, type_of);
             }
-            Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
-                lhs: child(&l.lhs, None),
-                op: l.op.clone(),
-                rhs: child(&l.rhs, None),
-                span: l.span,
-            }),
-            Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
-                op: u.op.clone(),
-                expr: child(&u.expr, if u.op == UnaryOp::Neg { expected } else { None }),
-                span: u.span,
-            }),
+            Expr::LogicalOp(l) => {
+                *l.lhs = typed(&l.lhs, None, type_of);
+                *l.rhs = typed(&l.rhs, None, type_of);
+            }
+            Expr::UnaryOp(u) => {
+                *u.expr = typed(
+                    &u.expr,
+                    if u.op == UnaryOp::Neg { expected } else { None },
+                    type_of,
+                );
+            }
             Expr::AsCast(c) => {
                 // A cast's destination is not the context of its source expression.
-                let expr = child(&c.expr, None);
-                let source_ty = c
-                    .source_ty
-                    .clone()
-                    .or_else(|| int_type(&expr, type_of).map(Type::Scalar));
-                Expr::AsCast(AsCastExpr {
-                    expr,
-                    target_ty: c.target_ty.clone(),
-                    source_ty,
-                    span: c.span,
-                })
+                *c.expr = typed(&c.expr, None, type_of);
+                if c.source_ty.is_none() {
+                    c.source_ty = int_type(&c.expr, type_of).map(Type::Scalar);
+                }
             }
             // Calls receive argument context from their declared parameters during abstraction.
-            _ => e.clone(),
+            _ => {}
         }
+        result
     }
     typed(e, expected, type_of)
 }
