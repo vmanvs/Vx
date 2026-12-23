@@ -16,6 +16,7 @@
 use super::super::*;
 use super::old_values::{OldValues, Place};
 use super::raw::expr_mentions;
+use crate::hir::borrow_cx::insert_shared;
 use crate::hir::check::else_if_uses;
 use crate::hir::check_state::{
     ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow, Fact,
@@ -55,14 +56,13 @@ pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symb
 
 impl<'a> TypeChecker<'a> {
     /// The constant environment as one map, the innermost scope winning.
+    /// A variable without a known value hides the values of outer variables with its name.
     pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
-        let mut env = HashMap::new();
-        for scope in &self.consteval.env {
-            for (k, v) in scope.iter() {
+        self.fold_consteval_scopes(|env, _, values| {
+            for (k, v) in values.iter() {
                 env.insert(k.clone(), v.clone());
             }
-        }
-        env
+        })
     }
 
     /// The constant values that `expr` reads: the values of the names in it. `eval_expr` runs
@@ -74,8 +74,7 @@ impl<'a> TypeChecker<'a> {
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
-                let innermost = self.consteval.env.iter().rev();
-                if let Some(value) = innermost.filter_map(|scope| scope.get(&id.name)).next() {
+                if let Some(value) = self.known_value(&id.name) {
                     values.insert(id.name.clone(), value.clone());
                 }
             }
@@ -519,7 +518,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn branch_end(
         &mut self,
         stmts: &[Statement],
-    ) -> Option<Vec<std::collections::HashSet<String>>> {
+    ) -> Option<Vec<std::rc::Rc<std::collections::HashSet<String>>>> {
         let exit = stmts.iter().find_map(|s| match s {
             // The leave of a failed join goes out of a `tasks` block, not out of a loop.
             Statement::Return(_) => Some(0),
@@ -1395,7 +1394,9 @@ impl<'a> TypeChecker<'a> {
             .bound_behind_ref
             .last_mut()
             .expect("a match arm has a scope");
-        scope.extend(bound.iter().map(|n| n.to_string()));
+        for name in &bound {
+            insert_shared(scope, name);
+        }
     }
 
     /// E4008 when `place` is, or is part of, a name that a `match` on a reference bound. The
@@ -2039,7 +2040,7 @@ impl<'a> TypeChecker<'a> {
                 let marks_before = self.moved_snapshot();
                 let borrows_before = self.borrow.snapshot();
                 let mut arm_borrows = Vec::new();
-                let mut joined: Option<Vec<std::collections::HashSet<String>>> = None;
+                let mut joined: Option<Vec<std::rc::Rc<std::collections::HashSet<String>>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.
                 let start = BranchStart {
                     facts: self.consteval.constraints.clone(),
@@ -2776,7 +2777,7 @@ impl<'a> TypeChecker<'a> {
                     span: e.span,
                 }));
 
-                let call_func = decl::Function {
+                let mut call_func = decl::Function {
                     locals: Vec::new(),
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
@@ -2797,6 +2798,9 @@ impl<'a> TypeChecker<'a> {
                     file: self.errors.file.clone(),
                     package: None,
                 };
+                // The body holds the IDs of the function around the closure. A parallel compile
+                // does not check this function, so it gets its own IDs here.
+                crate::syntax::locals::number_locals(&mut call_func);
 
                 self.mono.functions.push((call_func, 0));
 
@@ -3300,7 +3304,7 @@ fn visit_new_old_values(
 /// Whether the prover can read the fact `e` as true or false. It knows only numbers, so a `bool`
 /// variable such as the `c` of `if c` is not one. Inside "one branch or another", such a fact
 /// would make the prover ignore the whole fact.
-fn is_a_condition(e: &Expr) -> bool {
+pub(crate) fn is_a_condition(e: &Expr) -> bool {
     match e {
         Expr::RelationalOp(_) => true,
         Expr::LogicalOp(l) => is_a_condition(&l.lhs) && is_a_condition(&l.rhs),

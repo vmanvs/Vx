@@ -814,14 +814,14 @@ impl<'a> TypeChecker<'a> {
         for (i, places) in borrows.iter().enumerate() {
             for other_places in &borrows[i + 1..] {
                 // Of the places both arguments reach, the one where the most is mutable.
+                let checker = &*self;
                 let shared = places
                     .iter()
                     .flat_map(|(base, path, is_mut)| {
                         other_places.iter().filter_map(
                             move |(other_base, other_path, other_is_mut)| {
-                                (base == other_base
-                                    && crate::hir::places::paths_may_alias(path, other_path))
-                                .then_some((base, *is_mut as u8 + *other_is_mut as u8))
+                                (base == other_base && checker.places_may_alias(path, other_path))
+                                    .then_some((base, *is_mut as u8 + *other_is_mut as u8))
                             },
                         )
                     })
@@ -1141,6 +1141,26 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The place that the argument `e` of a call gives to a reference parameter: `x` for `&x`,
+    /// and `r` for the reborrow `&*r` of a reference `r`. A raw pointer `p` keeps `*p`, because
+    /// `p[i]` is an element of memory at `p` and not an element of `*p`.
+    pub(crate) fn argument_place<'e>(&self, e: &'e Expr) -> &'e Expr {
+        match (e, crate::hir::prover::without_borrow(e)) {
+            (Expr::Borrow(_), Expr::Dereference(d)) => match d.expr.as_ref() {
+                Expr::Identifier(id)
+                    if matches!(
+                        self.lookup(id.name.as_ref()),
+                        Some((Type::Borrow { .. }, _))
+                    ) =>
+                {
+                    &d.expr
+                }
+                _ => crate::hir::prover::without_borrow(e),
+            },
+            (_, place) => place,
+        }
+    }
+
     /// E8006: a call must meet the called function's `requires`. Each one, with the call's
     /// arguments in place of the parameters, must follow from what the prover knows at the call.
     /// An argument the prover cannot model, such as another call, is an unknown value.
@@ -1197,7 +1217,7 @@ impl<'a> TypeChecker<'a> {
             .collect::<Vec<_>>();
         let mut names = extents.values;
         for (i, (param, arg)) in params.iter().zip(args).enumerate() {
-            let arg = crate::hir::prover::without_borrow(arg);
+            let arg = self.argument_place(arg);
             let value = if crate::hir::prover::is_modelled(arg) {
                 arg.clone()
             } else {
@@ -3622,16 +3642,18 @@ impl<'a> TypeChecker<'a> {
                         if !self.bound_holds(&bound, &concrete_ty) {
                             if !self.speculating {
                                 // For `Send` and `Sync`, say which field is the reason.
-                                let why =
-                                    super::thread_safety::ThreadTrait::from_name(&bound.trait_name)
-                                        .and_then(|which| {
-                                            self.why_not_thread_trait(&concrete_ty, which)
-                                        })
-                                        .map(|why| format!(": {why}"))
-                                        .unwrap_or_default();
+                                let why = self
+                                    .env
+                                    .thread_trait(&bound.trait_name)
+                                    .and_then(|which| {
+                                        self.why_not_thread_trait(&concrete_ty, which)
+                                    })
+                                    .map(|why| format!(": {why}"))
+                                    .unwrap_or_default();
+                                let bound_shown = self.env.display_bound(&bound);
                                 self.errors.push(format!(
                                     "Type '{}' does not implement trait '{}' required by parameter '{}'{}",
-                                    concrete_ty, bound, g_name, why
+                                    concrete_ty, bound_shown, g_name, why
                                 ));
                             }
                             success = false;
@@ -5521,7 +5543,6 @@ impl<'a> TypeChecker<'a> {
                         shared: false,
                         read_only_source: false,
                         source_borrowed_for_call: false,
-                        route_index: None,
                         span: method_span,
                     });
                     // Mark it so the per-seam obligation in `check_transfer_expr` sends
@@ -5541,7 +5562,6 @@ impl<'a> TypeChecker<'a> {
                         shared: false,
                         read_only_source: false,
                         source_borrowed_for_call: false,
-                        route_index: None,
                         span: Span::default(),
                     });
                 } else if _method.as_ref() == "as_ptr" || **_method == *"as_mut_ptr" {

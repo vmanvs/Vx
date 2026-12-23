@@ -60,8 +60,34 @@ def probe_source(dim, target):
     return "\n".join(lines) + "\n"
 
 
+def _is_probe_path(path, src, raw_file):
+    if not isinstance(path, str):
+        return False
+    if path == src or (raw_file is not None and path == raw_file):
+        return True
+    if os.path.normpath(path) == os.path.normpath(src):
+        return True
+    return os.path.realpath(path) == os.path.realpath(src)
+
+
+def _strip_probe_paths(rec, src, probe_name):
+    # Both the record and each diagnostic from the probe name the probe by its path, which is
+    # wherever this ran. Left in, the frozen artifact is not byte-reproducible (regenerating
+    # elsewhere diffs on every rejected cell) and commits a local filesystem path into the paper
+    # repo. Replace the probe path with the logical cell name; keep diagnostics about other files
+    # (such as a machine file) as they are.
+    raw_file = rec.get("file")
+    if "file" in rec:
+        rec["file"] = probe_name
+    for diag in rec.get("diagnostics") or []:
+        if isinstance(diag, dict) and "file" in diag and _is_probe_path(diag["file"], src, raw_file):
+            diag["file"] = probe_name
+    return rec
+
+
 def harvest(vxc, machine, dim, target, workdir):
-    src = os.path.join(workdir, f"probe_{dim}_{target}.vx")
+    probe_name = f"probe_{dim}_{target}.vx"
+    src = os.path.join(workdir, probe_name)
     with open(src, "w") as f:
         f.write(probe_source(dim, target))
     js = os.path.join(workdir, f"probe_{dim}_{target}.json")
@@ -95,13 +121,7 @@ def harvest(vxc, machine, dim, target, workdir):
         return {"harvest_error": (proc.stderr or proc.stdout).strip()[:400]}
     with open(js) as f:
         rec = json.load(f)
-    # The record names the probe by its absolute path, which is wherever this ran. Left in, the
-    # frozen artifact is not byte-reproducible (regenerating elsewhere diffs on every file) and it
-    # commits a local filesystem path into the paper repo. Replaced with the logical cell name,
-    # which is the only part that identifies anything.
-    if "file" in rec:
-        rec["file"] = f"probe_{dim}_{target}.vx"
-    return rec
+    return _strip_probe_paths(rec, src, probe_name)
 
 
 def main():
