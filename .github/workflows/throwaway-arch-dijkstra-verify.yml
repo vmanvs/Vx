@@ -1,0 +1,92 @@
+name: Throwaway check of the single route search
+
+on:
+  push:
+    branches: ['probe/consteval-timing']
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  verify:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Trailing whitespace
+        run: |
+          if grep -nE '[[:space:]]+$' src/arch.rs; then exit 1; fi
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Unit tests of arch.rs
+        run: cargo test --release --lib arch::tests
+      - name: Build
+        run: |
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+      - name: The three fixtures of transfers between devices
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/target/release:$PATH"
+          for f in pass/transfer_between_devices_of_a_topology fail/transfer_between_devices_with_no_path fail/transfer_with_invalid_device_index; do
+            p="tests/frontend/$f.vx"
+            grep -E '^// RUN:' "$p" | sed "s|^// RUN: ||; s|%s|$p|g" > run_lines
+            test -s run_lines
+            while IFS= read -r line; do
+              echo "+ $line"
+              bash -o pipefail -c "not() { ! \"\$@\"; }; $line"
+            done < run_lines
+            echo "PASS $p"
+          done
+          rm run_lines
+      - name: All tests
+        env:
+          VX_TESTS_NEED_THREAD_SANITIZER: 1
+        run: cargo test --release --workspace
+
+  sabotage:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Break one thing at a time
+        run: |
+          curl -fsSL -o /tmp/base_arch.rs https://raw.githubusercontent.com/vx-lang/Vx/5a94f4e8859779bd8d13a590a8625236463140bd/src/arch.rs
+          python3 .github/throwaway_sabotage.py /tmp/base_arch.rs
+          git diff --exit-code src/arch.rs
