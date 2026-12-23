@@ -1,0 +1,81 @@
+name: Throwaway check of freeze.py diagnostic paths
+
+on:
+  push:
+    branches: ['probe/consteval-timing']
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  verify:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Run memalg unit tests
+        run: python3 -m unittest discover -v -s utils/memalg -p 'test_*.py'
+
+      - name: Trailing whitespace check
+        run: |
+          if grep -nE '[[:space:]]+$' utils/memalg/freeze.py utils/memalg/test_freeze.py .github/workflows/ci.yml; then exit 1; fi
+
+      - name: Build vxc
+        run: cargo build --release --bin vxc
+
+      - name: Run freeze.py --verify (all 240 cells)
+        run: python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen --verify
+
+      - name: Verify no temp dir path leaks into frozen JSON
+        run: |
+          if grep -rn '/tmp/frozen' /tmp/frozen/*.json; then
+            echo "ERROR: temp path leaked into frozen JSON"
+            exit 1
+          fi
+          echo "clean: 0 temp paths in $(ls /tmp/frozen/*.json | wc -l) JSON files"
+
+      - name: Sabotage check (remove diagnostic path rewrite)
+        run: |
+          python3 - <<'PY'
+          p = "utils/memalg/freeze.py"
+          text = open(p, encoding="utf-8").read()
+          old = '    for diag in rec.get("diagnostics") or []:\n        if isinstance(diag, dict) and "file" in diag and _is_probe_path(diag["file"], src, raw_file):\n            diag["file"] = probe_name\n'
+          assert old in text, "expected snippet not found"
+          open(p, "w", encoding="utf-8").write(text.replace(old, "", 1))
+          PY
+          if python3 -m unittest discover -v -s utils/memalg -p 'test_*.py'; then
+            echo "ERROR: unit test did not catch sabotage"
+            exit 1
+          fi
+          echo "unit test caught sabotage as expected"
+          git config user.name "ci-sabotage"
+          git config user.email "ci-sabotage@example.com"
+          git commit -am "sabotage: remove diagnostic file rewrite"
+          if python3 utils/memalg/freeze.py --vxc target/release/vxc --out /tmp/frozen-sabotage --verify; then
+            echo "ERROR: freeze.py --verify did not catch sabotage"
+            exit 1
+          fi
+          echo "freeze.py --verify caught sabotage as expected"
