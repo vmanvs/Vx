@@ -65,7 +65,7 @@ Topology Device {
   transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
 }
 
-fn reads_twice(flag : bool, x : &Tensor<f32, [4], Memory::HBM>) -> void {
+fn reads_twice(flag: bool, x: &Tensor<f32, [4], Memory::HBM>) -> void {
   if flag {
     let _a = transfer(x, Memory::CPU_DRAM);
   }
@@ -73,7 +73,7 @@ fn reads_twice(flag : bool, x : &Tensor<f32, [4], Memory::HBM>) -> void {
   return;
 }
 
-fn rebinds(flag : bool) -> Tensor<f32, [4], Memory::HBM> {
+fn rebinds(flag: bool) -> Tensor<f32, [4], Memory::HBM> {
   let mut x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
   if flag {
     x = transfer(Tensor<f32, [4]>::fill(2.0), Memory::HBM);
@@ -81,7 +81,7 @@ fn rebinds(flag : bool) -> Tensor<f32, [4], Memory::HBM> {
   return x;
 }
 
-fn count(_x : &Tensor<f32, [4], Memory::HBM>) -> i64 {
+fn count(_x: &Tensor<f32, [4], Memory::HBM>) -> i64 {
   return 4;
 }
 

@@ -133,23 +133,3 @@ jobs:
               print("VIOLATIONS:", violations[:10])
               sys.exit(1)
           PY
-
-  sabotage:
-    needs: llvm
-    runs-on: ubuntu-26.04
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ${{ needs.llvm.outputs.key }}-test
-          save-if: 'false'
-      - uses: ./.github/actions/use-own-llvm
-        with:
-          key: ${{ needs.llvm.outputs.key }}
-      - name: Break one thing at a time
-        run: |
-          python3 .github/throwaway_sabotage.py
-          git diff --exit-code src/hir/check/program_graph.rs
