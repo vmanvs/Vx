@@ -3068,14 +3068,15 @@ mod tests {
             rate_edge(cs("A"), cs("B"), 200),
             rate_edge(cs("B"), cs("GPU"), 200),
         ]);
-        let through_a_and_b = vec![cs("GPU"), cs("A"), cs("B"), cs("GPU")];
         assert_eq!(
             g.transfer_path_via_other_space(&cs("GPU")),
-            Some((3, through_a_and_b.clone())),
-            "by bandwidth"
+            Some((3, vec![cs("GPU"), cs("A"), cs("B"), cs("GPU")]))
         );
+    }
 
-        // The same shape with only declared weights.
+    #[test]
+    fn via_other_space_adds_first_hop_and_return_weights() {
+        // The same shape as the test above, but no edge has a bandwidth, so the weights decide.
         let mut g = TransferCostGraph::default();
         g.add_transfer_edge(cs("GPU"), cs("FAST_OUT"), 1);
         g.add_transfer_edge(cs("FAST_OUT"), cs("GPU"), 9);
@@ -3086,8 +3087,7 @@ mod tests {
         g.add_transfer_edge(cs("B"), cs("GPU"), 1);
         assert_eq!(
             g.transfer_path_via_other_space(&cs("GPU")),
-            Some((5, through_a_and_b)),
-            "by declared weight"
+            Some((5, vec![cs("GPU"), cs("A"), cs("B"), cs("GPU")]))
         );
     }
 

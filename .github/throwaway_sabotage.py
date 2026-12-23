@@ -12,6 +12,7 @@ STAGES = "via_other_space_stages_through_host_and_skips_self_edge"
 NONE = "via_other_space_is_none_without_return_path"
 TIE = "via_other_space_keeps_first_declared_relay_on_tie"
 ADDS = "via_other_space_adds_first_hop_and_return_costs"
+WEIGHTS = "via_other_space_adds_first_hop_and_return_weights"
 PRICED = "via_other_space_prefers_priced_route_over_unpriced_route"
 
 COST = "cost: first_cost.saturating_add(rest_key.cost),"
@@ -21,14 +22,8 @@ GUARD = "            if priced_only && priced.is_none() {\n                conti
 LESS = "is_none_or(|(key, _)| total_key < *key)"
 
 BREAKS = [
-    ("1 compare by weight only", COST, "cost: 0,", {FASTER}),
-    ("2 follow a self-edge on the first hop", SELF, "", {STAGES, NONE}),
-    ("3 the last tie wins", LESS, LESS.replace("<", "<="), {TIE}),
-    ("4a leave out the first-hop cost", COST, "cost: rest_key.cost,", {ADDS}),
-    ("4b leave out the return cost", COST, "cost: first_cost,", {ADDS}),
-    ("4c leave out the first-hop weight", WEIGHT, "weight: rest_key.weight,", {ADDS}),
-    ("4d leave out the return weight", WEIGHT, "weight: *edge_weight,", {ADDS}),
-    ("5 accept a first hop with no bandwidth", GUARD, "", {PRICED}),
+    ("4c leave out the first-hop weight", WEIGHT, "weight: rest_key.weight,", {ADDS, WEIGHTS}, "FAST_BACK"),
+    ("4d leave out the return weight", WEIGHT, "weight: *edge_weight,", {ADDS, WEIGHTS}, "FAST_OUT"),
 ]
 
 
@@ -43,16 +38,17 @@ def run(text):
         return None, "DID NOT COMPILE", ""
     failed = set(re.findall(r"^test arch::tests::(\S+) \.\.\. FAILED", p.stdout, re.M))
     detail = "\n".join(re.findall(r"^(?:thread '.*panicked at .*|assertion .*| *left: .*| *right: .*)$", p.stdout, re.M))
-    return failed, ran.group(0), detail
+    passed = sum(int(n) for n in re.findall(r"test result: .*? (\d+) passed", p.stdout))
+    return failed, f"{passed} passed, {len(failed)} failed", detail
 
 
 bad = 0
 failed, result, _ = run(clean)
 print(f"CLEAN | {result}")
-if failed != set():
+if failed != set() or result != "78 passed, 0 failed":
     sys.exit("the clean file does not pass")
 
-for name, old, new, want in BREAKS:
+for name, old, new, want, relay in BREAKS:
     # The new function is the only place these lines may change.
     start = clean.index("    fn search_via_other_space(")
     end = clean.index("    /// One Dijkstra pass.")
@@ -60,14 +56,11 @@ for name, old, new, want in BREAKS:
     assert fn.count(old) == 1, (name, fn.count(old))
     failed, result, detail = run(clean[:start] + fn.replace(old, new) + clean[end:])
     ok = failed is not None and want <= failed
+    left = re.search(r"thread 'arch::tests::" + WEIGHTS + r"'.*?^ *left: (.*?)$", detail, re.M | re.S)
+    ok = ok and left is not None and relay in left.group(1)
+    print(f"WEIGHTS TEST took {left and left.group(1)} | expected relay {relay}")
     bad += not ok
     print(f"BREAK {name} | {'caught' if ok else 'NOT CAUGHT'} | expected {sorted(want)} | failed {sorted(failed or [])} | {result}")
     print(detail, flush=True)
 
-# For information: the new tests against the code before this change.
-base = open(sys.argv[1], encoding="utf-8").read()
-assert base.count(MOD) == 1 and clean.count(MOD) == 1
-failed, result, detail = run(base.split(MOD)[0] + MOD + clean.split(MOD)[1])
-print(f"OLD CODE, NEW TESTS (information only) | failed {sorted(failed or [])} | {result}")
-print(detail)
 sys.exit(1 if bad else 0)
