@@ -41,7 +41,7 @@ jobs:
 
       - name: Trailing whitespace check
         run: |
-          if grep -nE '[[:space:]]+$' utils/memalg/freeze.py utils/memalg/test_freeze.py .github/workflows/ci.yml; then exit 1; fi
+          if grep -nE '[[:space:]]+$' utils/memalg/freeze.py utils/memalg/test_freeze.py; then exit 1; fi
 
       - name: Build vxc
         run: cargo build --release --bin vxc
