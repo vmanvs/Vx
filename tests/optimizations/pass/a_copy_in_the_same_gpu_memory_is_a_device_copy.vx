@@ -19,19 +19,17 @@
 // CHECK-LABEL: llvm.func internal @copy_in_builtin_memory(
 // CHECK: llvm.call @vx_plugin_transfer_peer(
 //
-// CHECK-LABEL: llvm.func internal @async_copy_in_declared_memory(
-// CHECK: llvm.call @vx_plugin_transfer_peer(
-//
 // The second call makes the CPU tensor that the last `transfer` fills.
 // CHECK-LABEL: llvm.func internal @copy_from_the_cpu(
 // CHECK-NOT: llvm.call @vx_plugin_transfer_peer(
 // CHECK-COUNT-2: llvm.call @vx_plugin_alloc_and_transfer(
 //
+// CHECK-LABEL: llvm.func internal @async_copy_in_declared_memory(
+// CHECK: llvm.call @vx_plugin_transfer_peer(
+//
 // CHECK-LABEL: llvm.func internal @async_copy_from_the_cpu(
 // CHECK-NOT: llvm.call @vx_plugin_transfer_peer(
 // CHECK: llvm.call @vx_plugin_alloc_and_transfer_async(
-//
-// CHECK-LABEL: llvm.func @main(
 
 Memory CPU_DRAM {}
 Memory HBM {
@@ -58,16 +56,16 @@ fn copy_in_builtin_memory() -> f32 {
   return home[0];
 }
 
+fn copy_from_the_cpu() -> f32 {
+  let a = transfer(Tensor<f32, [4]>::fill(4.0), Memory::HBM);
+  let home = transfer(a, Memory::CPU_DRAM);
+  return home[0];
+}
+
 fn async_copy_in_declared_memory() -> f32 {
   let a = transfer(Tensor<f32, [4]>::fill(3.0), Memory::HBM);
   let b = transfer_async(a, Memory::HBM).wait();
   let home = transfer(b, Memory::CPU_DRAM);
-  return home[0];
-}
-
-fn copy_from_the_cpu() -> f32 {
-  let a = transfer(Tensor<f32, [4]>::fill(4.0), Memory::HBM);
-  let home = transfer(a, Memory::CPU_DRAM);
   return home[0];
 }
 

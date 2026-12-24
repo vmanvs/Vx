@@ -28,7 +28,8 @@ for line in fixture:
         groups[group] = [line]
     elif line.startswith("// CHECK") and group:
         groups[group].append(line)
-MAIN = groups.pop("main")
+names = list(groups)
+END = {g: [groups[n][0]] for g, n in zip(names, names[1:])}
 print({g: len(c) - 1 for g, c in groups.items()})
 SAME = {"copy_in_declared_memory", "copy_in_builtin_memory", "async_copy_in_declared_memory"}
 HOST = {"copy_from_the_cpu", "async_copy_from_the_cpu"}
@@ -61,7 +62,7 @@ def state(name, text, loop_must_pass):
         assert r.returncode == 0, r.stderr[-2000:]
         for g, lines in groups.items():
             for c in lines[1:]:
-                ok, why = filecheck(r.stdout, [lines[0], c, MAIN[0]])
+                ok, why = filecheck(r.stdout, [lines[0], c] + END.get(g, []))
                 got[(mode, g, c)] = ok
                 print(f"{name} | {mode} | {g} | {c[3:]} | {'pass' if ok else 'FAIL ' + why}")
     t = sh(["cargo", "test", "--release", "--workspace", "--test", "integration_test", LOOP])
