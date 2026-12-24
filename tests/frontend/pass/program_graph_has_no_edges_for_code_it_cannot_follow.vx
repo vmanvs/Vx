@@ -13,7 +13,8 @@
 // The same holds when a `transfer` or a call that returns a placed tensor gives a field of a
 // struct, or when a call returns a `&mut` or `&` reference to a placed tensor (concrete or
 // generic). A returned reference names a caller buffer, not a fresh one, so those functions
-// get no edges either.
+// get no edges either. In `call_returning_shared_ref_into_call`, `count` gets no node because
+// `look` already refused and returned no buffer.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
 // CHECK: "program_graph": [

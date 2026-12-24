@@ -60,23 +60,17 @@ jobs:
             ./target/release/vx-format /tmp/fmt_check.vx
             diff -u "$f" /tmp/fmt_check.vx
           done
-      - name: Unit test
-        run: cargo test --release --lib diagnostics_json::tests::program_graph_without_edges_says_why
-      - name: All program_graph FileCheck fixtures
+      - name: All program_graph FileCheck fixtures and determinism
         run: |
           FILECHECK=$(command -v FileCheck || find "$LLVM_PREFIX/bin" /usr/lib/llvm*/bin -name 'FileCheck*' 2>/dev/null | head -n 1)
-          echo "Using FileCheck: $FILECHECK"
           for f in tests/frontend/pass/program_graph_*.vx; do
             echo "=== $f ==="
             out=$(./target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null)
             if ! printf '%s\n' "$out" | "$FILECHECK" "$f"; then
-              echo "--- JSON output for $f ---"
               printf '%s\n' "$out"
               exit 1
             fi
           done
-      - name: Determinism check
-        run: |
           for f in \
             tests/frontend/pass/program_graph_has_no_edges_for_code_it_cannot_follow.vx \
             tests/frontend/pass/program_graph_marks_may_only_for_an_uncertain_producer.vx; do
@@ -84,52 +78,69 @@ jobs:
             ./target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null > /tmp/run2.json
             diff -u /tmp/run1.json /tmp/run2.json
           done
-      - name: Corpus sweep
+      - name: Probe nested shared reference (&&Tensor)
         run: |
-          python3 - <<'PY'
-          import glob, json, subprocess, sys
-          files = sorted(glob.glob("tests/**/*.vx", recursive=True))
-          panics = []
-          violations = []
-          graphs = 0
-          with_edges = 0
-          absent = 0
-          total_edges = 0
-          for f in files:
-              p = subprocess.run(
-                  ["./target/release/vxc", f, "--action", "emit-mlir", "-o", "/dev/null", "--diagnostics-json"],
-                  capture_output=True, text=True
-              )
-              if p.returncode < 0 or "panicked at" in p.stderr:
-                  panics.append((f, p.returncode, p.stderr[:300]))
-                  continue
-              if not p.stdout.strip():
-                  continue
-              try:
-                  data = json.loads(p.stdout)
-              except Exception:
-                  continue
-              for g in data.get("program_graph", []):
-                  graphs += 1
-                  edges = g.get("edges")
-                  reason = g.get("edges_absent_reason")
-                  if edges is None:
-                      absent += 1
-                      if not reason:
-                          violations.append((f, g.get("function"), "edges is null without reason"))
-                      for lp in g.get("loops", []):
-                          if lp.get("carried"):
-                              violations.append((f, g.get("function"), "carried edges non-empty when refused"))
-                  else:
-                      with_edges += 1
-                      total_edges += len(edges)
-                      if reason is not None:
-                          violations.append((f, g.get("function"), "edges present with reason"))
-          print(f"Swept {len(files)} files: {graphs} graphs ({with_edges} with edges, {absent} absent, {total_edges} edges)")
-          if panics:
-              print("PANICS:", panics[:10])
-              sys.exit(1)
-          if violations:
-              print("VIOLATIONS:", violations[:10])
-              sys.exit(1)
-          PY
+          cat <<'EOF' > /tmp/probe_nested_ref.vx
+          Memory CPU_DRAM {}
+          Memory HBM { scope: device, managed: explicit }
+          Topology Device {
+            memory: Memory::HBM,
+            visible: [Memory::HBM],
+            transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+            transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+          }
+          fn look2(x: &&Tensor<f32, [4], Memory::HBM>) -> &&Tensor<f32, [4], Memory::HBM> {
+            return x;
+          }
+          fn main() -> i32 {
+            let x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+            let r = &x;
+            let rr = look2(&r);
+            let mut out = transfer(Tensor<f32, [4]>::fill(0.0), Memory::HBM);
+            spawn on(Topology::Device) {
+              for i in 0..4 {
+                out[i] = (*rr)[i] + 1.0;
+              }
+            }
+            let _back = transfer(out, Memory::CPU_DRAM);
+            return 0;
+          }
+          EOF
+          set +e
+          ./target/release/vxc /tmp/probe_nested_ref.vx --action emit-mlir -o /dev/null --diagnostics-json > /tmp/probe_out.json 2> /tmp/probe_err.txt
+          echo "probe exit: $?"
+          echo "--- probe stdout ---"
+          cat /tmp/probe_out.json
+          echo "--- probe stderr ---"
+          cat /tmp/probe_err.txt
+      - name: Parallel corpus sweep with baseline diff
+        run: |
+          cp target/release/vxc /tmp/vxc-branch
+          python3 .github/throwaway_sweep.py /tmp/vxc-branch /tmp/sweep-branch.json
+          git checkout HEAD~0 -- src/hir/check/program_graph.rs || true
+          git apply -R .github/baseline_patch.diff
+          cargo build --release --bin vxc
+          cp target/release/vxc /tmp/vxc-base
+          git checkout -- src/hir/check/program_graph.rs
+          python3 .github/throwaway_sweep.py /tmp/vxc-base /tmp/sweep-base.json
+          python3 .github/throwaway_sweep.py --diff /tmp/sweep-base.json /tmp/sweep-branch.json
+
+  sabotage:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Exact line-level and independent-function sabotage checks
+        run: |
+          python3 .github/throwaway_sabotage.py
+          git diff --exit-code src/hir/check/program_graph.rs
