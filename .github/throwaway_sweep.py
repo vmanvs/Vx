@@ -5,21 +5,29 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 def run_one(args):
-    vxc, path = args
+    vxc, idx, path, tmpdir = args
+    diag_path = os.path.join(tmpdir, f"d_{idx}.json")
     p = subprocess.run(
-        [vxc, path, "--action", "emit-mlir", "-o", "/dev/null", "--diagnostics-json"],
+        [vxc, path, "--action", "emit-mlir", "-o", "/dev/null", "--diagnostics-json", diag_path],
         capture_output=True, text=True,
     )
     if p.returncode < 0 or "panicked at" in p.stderr:
         return ("panic", path, p.returncode, p.stderr[:300])
-    if not p.stdout.strip():
+    if not os.path.exists(diag_path):
         return ("no_json", path, p.returncode, None)
     try:
-        data = json.loads(p.stdout)
-    except Exception:
-        return ("bad_json", path, p.returncode, None)
+        with open(diag_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        return ("bad_json", path, p.returncode, str(e))
+    finally:
+        try:
+            os.remove(diag_path)
+        except OSError:
+            pass
     graphs = []
     violations = []
     for g in data.get("program_graph", []):
@@ -53,30 +61,32 @@ def sweep(vxc, out_path):
     with_edges = 0
     absent = 0
     total_edges = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        for kind, path, rc, payload in ex.map(run_one, [(vxc, f) for f in files]):
-            if kind == "panic":
-                panics.append((path, rc, payload))
-            elif kind == "no_json":
-                no_json += 1
-            elif kind == "bad_json":
-                bad_json += 1
-            else:
-                if rc == 0:
-                    compiled_ok += 1
+    with tempfile.TemporaryDirectory(prefix="vx_sweep_") as tmpdir:
+        tasks = [(vxc, i, f, tmpdir) for i, f in enumerate(files)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            for kind, path, rc, payload in ex.map(run_one, tasks):
+                if kind == "panic":
+                    panics.append((path, rc, payload))
+                elif kind == "no_json":
+                    no_json += 1
+                elif kind == "bad_json":
+                    bad_json += 1
                 else:
-                    compiled_err += 1
-                graphs, viols = payload
-                violations.extend(viols)
-                for fn, edge_count, reason in graphs:
-                    key = f"{path}::{fn}"
-                    per_fn[key] = {"edges": edge_count, "reason": reason}
-                    if edge_count is None:
-                        absent += 1
-                        reasons[reason] += 1
+                    if rc == 0:
+                        compiled_ok += 1
                     else:
-                        with_edges += 1
-                        total_edges += edge_count
+                        compiled_err += 1
+                    graphs, viols = payload
+                    violations.extend(viols)
+                    for fn, edge_count, reason in graphs:
+                        key = f"{path}::{fn}"
+                        per_fn[key] = {"edges": edge_count, "reason": reason}
+                        if edge_count is None:
+                            absent += 1
+                            reasons[reason] += 1
+                        else:
+                            with_edges += 1
+                            total_edges += edge_count
     summary = {
         "files": len(files),
         "compiled_ok": compiled_ok,
@@ -102,6 +112,9 @@ def sweep(vxc, out_path):
         print(f"  {c:4d}  {r}")
     if panics:
         print("PANICS:", panics[:10])
+        sys.exit(1)
+    if bad_json:
+        print(f"BAD JSON: {bad_json}")
         sys.exit(1)
     if violations:
         print("VIOLATIONS:", violations[:10])

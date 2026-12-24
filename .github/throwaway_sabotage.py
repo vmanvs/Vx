@@ -67,6 +67,7 @@ def extract_fn_check_block(fixture, fn_name):
     assert out, f"No CHECK block for {fn_name}"
     path = f"/tmp/check_{fn_name}.txt"
     with open(path, "w", encoding="utf-8") as f:
+        f.write('// CHECK: "program_graph": [\n')
         f.writelines(out)
     return path
 
@@ -82,13 +83,16 @@ def assert_fails_at_line(fixture, fn_name, needle, content, extra_substr=None):
         raise AssertionError(f"Expected {extra_substr!r} in FileCheck error, got:\n{err[:800]}")
     print(f"  OK: {fixture}:{expected_line} ({fn_name}) failed as expected")
 
-def assert_fn_block(fixture, fn_name, content, should_pass):
+def assert_fn_block(fixture, fn_name, content, should_pass, expected_needle=None):
     path = extract_fn_check_block(fixture, fn_name)
     rc, err = run_filecheck(path, content)
     if should_pass and rc != 0:
         raise AssertionError(f"Expected isolated block {fn_name} to PASS, got:\n{err[:800]}")
-    if not should_pass and rc == 0:
-        raise AssertionError(f"Expected isolated block {fn_name} to FAIL, but it passed!")
+    if not should_pass:
+        if rc == 0:
+            raise AssertionError(f"Expected isolated block {fn_name} to FAIL, but it passed!")
+        if expected_needle and expected_needle not in err:
+            raise AssertionError(f"Expected {expected_needle!r} in isolated {fn_name} failure, got:\n{err[:800]}")
     state = "PASSED" if should_pass else "FAILED"
     print(f"  OK: isolated {fn_name} {state} as expected")
 
@@ -120,8 +124,8 @@ try:
     )
     out = emit_json(FIXTURE_NO_EDGES)
     assert_fails_at_line(FIXTURE_NO_EDGES, "call_returning_shared_ref", '"edges": null', out)
-    assert_fn_block(FIXTURE_NO_EDGES, "generic_call_returning_shared_ref", out, should_pass=False)
-    assert_fn_block(FIXTURE_NO_EDGES, "call_returning_shared_ref_into_call", out, should_pass=False)
+    assert_fn_block(FIXTURE_NO_EDGES, "generic_call_returning_shared_ref", out, should_pass=False, expected_needle='"edges": null')
+    assert_fn_block(FIXTURE_NO_EDGES, "call_returning_shared_ref_into_call", out, should_pass=False, expected_needle='"callee": "count"')
 
     print("=== Sabotage 2: shared borrow omitted from ref_return_reason ===")
     apply_and_build(
@@ -130,8 +134,8 @@ try:
     )
     out = emit_json(FIXTURE_NO_EDGES)
     assert_fails_at_line(FIXTURE_NO_EDGES, "call_returning_shared_ref", '"edges": null', out)
-    assert_fn_block(FIXTURE_NO_EDGES, "generic_call_returning_shared_ref", out, should_pass=False)
-    assert_fn_block(FIXTURE_NO_EDGES, "call_returning_shared_ref_into_call", out, should_pass=False)
+    assert_fn_block(FIXTURE_NO_EDGES, "generic_call_returning_shared_ref", out, should_pass=False, expected_needle='"edges": null')
+    assert_fn_block(FIXTURE_NO_EDGES, "call_returning_shared_ref_into_call", out, should_pass=False, expected_needle='"callee": "count"')
 
     print("=== Sabotage 3: call() skips self.refuse(reason) on returned reference ===")
     apply_and_build(
@@ -158,7 +162,7 @@ try:
     )
     out = emit_json(FIXTURE_NO_EDGES)
     assert_fails_at_line(FIXTURE_NO_EDGES, "call_returning_mut_ref", '"edges": null', out)
-    assert_fn_block(FIXTURE_NO_EDGES, "generic_call_returning_mut_ref", out, should_pass=False)
+    assert_fn_block(FIXTURE_NO_EDGES, "generic_call_returning_mut_ref", out, should_pass=False, expected_needle='"edges": null')
 
     print("=== Sabotage 5: is_mut_ref treats shared borrow as mut borrow ===")
     apply_and_build(

@@ -20,7 +20,7 @@ jobs:
         with:
           restore: 'false'
 
-  verify:
+  sweep:
     needs: llvm
     runs-on: ubuntu-26.04
     env:
@@ -28,8 +28,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ needs.llvm.outputs.key }}-test
@@ -37,87 +35,11 @@ jobs:
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
-      - name: Trailing whitespace
-        run: |
-          if grep -nE '[[:space:]]+$' \
-            src/hir/check/program_graph.rs \
-            tests/frontend/pass/program_graph_has_no_edges_for_code_it_cannot_follow.vx \
-            tests/frontend/pass/program_graph_marks_may_only_for_an_uncertain_producer.vx; then
-            exit 1
-          fi
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Build vxc and vx-format
-        run: cargo build --release --bin vxc --bin vx-format
-      - name: Check vx-format on modified fixtures
-        run: |
-          for f in \
-            tests/frontend/pass/program_graph_has_no_edges_for_code_it_cannot_follow.vx \
-            tests/frontend/pass/program_graph_marks_may_only_for_an_uncertain_producer.vx; do
-            cp "$f" /tmp/fmt_check.vx
-            ./target/release/vx-format /tmp/fmt_check.vx
-            diff -u "$f" /tmp/fmt_check.vx
-          done
-      - name: All program_graph FileCheck fixtures and determinism
-        run: |
-          FILECHECK=$(command -v FileCheck || find "$LLVM_PREFIX/bin" /usr/lib/llvm*/bin -name 'FileCheck*' 2>/dev/null | head -n 1)
-          for f in tests/frontend/pass/program_graph_*.vx; do
-            echo "=== $f ==="
-            out=$(./target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null)
-            if ! printf '%s\n' "$out" | "$FILECHECK" "$f"; then
-              printf '%s\n' "$out"
-              exit 1
-            fi
-          done
-          for f in \
-            tests/frontend/pass/program_graph_has_no_edges_for_code_it_cannot_follow.vx \
-            tests/frontend/pass/program_graph_marks_may_only_for_an_uncertain_producer.vx; do
-            ./target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null > /tmp/run1.json
-            ./target/release/vxc "$f" --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null > /tmp/run2.json
-            diff -u /tmp/run1.json /tmp/run2.json
-          done
-      - name: Probe nested shared reference (&&Tensor)
-        run: |
-          cat <<'EOF' > /tmp/probe_nested_ref.vx
-          Memory CPU_DRAM {}
-          Memory HBM { scope: device, managed: explicit }
-          Topology Device {
-            memory: Memory::HBM,
-            visible: [Memory::HBM],
-            transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
-            transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
-          }
-          fn look2(x: &&Tensor<f32, [4], Memory::HBM>) -> &&Tensor<f32, [4], Memory::HBM> {
-            return x;
-          }
-          fn main() -> i32 {
-            let x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
-            let r = &x;
-            let rr = look2(&r);
-            let mut out = transfer(Tensor<f32, [4]>::fill(0.0), Memory::HBM);
-            spawn on(Topology::Device) {
-              for i in 0..4 {
-                out[i] = (*rr)[i] + 1.0;
-              }
-            }
-            let _back = transfer(out, Memory::CPU_DRAM);
-            return 0;
-          }
-          EOF
-          set +e
-          ./target/release/vxc /tmp/probe_nested_ref.vx --action emit-mlir -o /dev/null --diagnostics-json > /tmp/probe_out.json 2> /tmp/probe_err.txt
-          echo "probe exit: $?"
-          echo "--- probe stdout ---"
-          cat /tmp/probe_out.json
-          echo "--- probe stderr ---"
-          cat /tmp/probe_err.txt
       - name: Parallel corpus sweep with baseline diff
         run: |
+          cargo build --release --bin vxc
           cp target/release/vxc /tmp/vxc-branch
           python3 .github/throwaway_sweep.py /tmp/vxc-branch /tmp/sweep-branch.json
-          git checkout HEAD~0 -- src/hir/check/program_graph.rs || true
           git apply -R .github/baseline_patch.diff
           cargo build --release --bin vxc
           cp target/release/vxc /tmp/vxc-base
