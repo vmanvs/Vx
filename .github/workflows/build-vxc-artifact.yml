@@ -1,4 +1,4 @@
-name: Build Linux vxc bundle artifact
+name: Build Ubuntu 24.04 vxc bundle artifact
 
 on:
   push:
@@ -8,57 +8,39 @@ env:
   VX_VERSION_WITH_COMMIT: 1
 
 jobs:
-  llvm:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 360
-    outputs:
-      key: ${{ steps.llvm.outputs.key }}
-    steps:
-      - uses: actions/checkout@v7
-      - id: llvm
-        uses: ./.github/actions/build-own-llvm
-        with:
-          restore: "false"
-
   package-vxc:
-    needs: llvm
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ${{ needs.llvm.outputs.key }}-release-vxc
-          save-if: "false"
-      - uses: ./.github/actions/use-own-llvm
-        with:
-          key: ${{ needs.llvm.outputs.key }}
-      - name: Install packaging dependencies
+      - name: Provision Ubuntu 24.04 LLVM 22 and MLIR 22
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq z3 patchelf
+          set -euo pipefail
+          ./scripts/provision/setup_linux.sh
+          sudo apt-get install -y -qq patchelf
+      - uses: ./.github/actions/install-rust
       - name: Build and package vxc tarball
         run: |
           set -euo pipefail
           ./setup.sh
           source config.local
           cargo build --release --workspace
-          export VX_BUNDLE_LLVM="$GITHUB_WORKSPACE/toolchain/install"
           VX_SKIP_BUILD=1 ./scripts/release/package.sh dev-graph
           ls -lh dist/
-          objdump -T dist/vx-dev-graph-x86_64-unknown-linux-gnu/libexec/vxc | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 8 || true
-      - name: Smoke test program traffic graph json
+      - name: Smoke test diagnostics json and jit execution
         run: |
           set -euo pipefail
+          source config.local
           VXC="$GITHUB_WORKSPACE/dist/vx-dev-graph-x86_64-unknown-linux-gnu/bin/vxc"
           "$VXC" tests/frontend/pass/program_graph_lists_the_buffer_a_loop_carries.vx --action emit-mlir -o /dev/null --diagnostics-json /tmp/diag.json
           grep -q "program_graph" /tmp/diag.json
           echo "Verified program_graph in diagnostics json"
-      - name: Upload Linux vxc bundle artifact
+          "$VXC" tests/frontend/pass/program_graph_lists_the_buffer_a_loop_carries.vx --run
+          echo "Verified jit run"
+      - name: Upload Ubuntu 24.04 vxc bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vxc-linux-x86_64-bundle
+          name: vxc-ubuntu24-x86_64-bundle
           path: dist/vx-dev-graph-x86_64-unknown-linux-gnu.tar.gz
           retention-days: 7
