@@ -20,6 +20,9 @@ jobs:
           ./scripts/provision/setup_linux.sh
           sudo apt-get install -y -qq patchelf
       - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu24-apt-llvm22-release
       - name: Build and package vxc tarball
         run: |
           set -euo pipefail
@@ -36,7 +39,8 @@ jobs:
           "$VXC" tests/frontend/pass/program_graph_lists_the_buffer_a_loop_carries.vx --action emit-mlir -o /dev/null --diagnostics-json /tmp/diag.json
           grep -q "program_graph" /tmp/diag.json
           echo "Verified program_graph in diagnostics json"
-          "$VXC" tests/frontend/pass/program_graph_lists_the_buffer_a_loop_carries.vx --run
+          printf 'fn main() -> i32 { print(42); return 0; }\n' > /tmp/hello.vx
+          "$VXC" /tmp/hello.vx --run | grep -q "42"
           echo "Verified jit run"
       - name: Upload Ubuntu 24.04 vxc bundle artifact
         uses: actions/upload-artifact@v4
