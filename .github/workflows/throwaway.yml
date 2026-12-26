@@ -1,4 +1,4 @@
-name: Throwaway check of copies in one device memory
+name: Throwaway check of the source memory of a transfer
 
 on:
   push:
@@ -20,6 +20,41 @@ jobs:
         with:
           restore: 'false'
 
+  verify:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Trailing whitespace
+        run: |
+          if grep -nE '[[:space:]]+$' src/arch.rs src/codegen/generator.rs src/codegen/lower/tensors.rs src/hir/flatten.rs tests/middle_end/pass/a_transfer_names_the_memory_of_its_source.vx; then exit 1; fi
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: vx-format
+        run: |
+          cargo build --release --bin vx-format
+          ./target/release/vx-format --check tests/middle_end/pass/a_transfer_names_the_memory_of_its_source.vx
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Build
+        run: |
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+      - name: All tests
+        run: cargo test --release --workspace --no-fail-fast
+
   sabotage:
     needs: llvm
     runs-on: ubuntu-26.04
@@ -40,4 +75,4 @@ jobs:
           cargo build --release --workspace
           scripts/build_solver_library.sh target/release/vxc
           python3 -u .github/throwaway_sabotage.py
-          git diff --exit-code runtime/vx_remote_routing.h
+          git diff --exit-code src

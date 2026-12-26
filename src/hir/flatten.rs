@@ -2176,9 +2176,9 @@ impl<'r> Lowerer<'r> {
                 };
                 let mem_id = crate::arch::memory_space_dispatch_id(&t.space) as u32 as u64;
                 // Where the value is now, which its type says.
-                let source = self
-                    .infer_ast_type(&t.expr)
-                    .map_or(0, |ty| crate::arch::source_topology_id(&ty) as u32);
+                let source = self.infer_ast_type(&t.expr).map_or(0, |ty| {
+                    crate::arch::source_topology_id(&ty, |p| p.space.clone()) as u32
+                });
                 let shared = if t.shared {
                     crate::bytecode::TRANSFER_SHARED
                 } else {
@@ -5697,9 +5697,17 @@ impl<'r> Lowerer<'r> {
         ix: &crate::syntax::IndexAccessExpr,
         locals: &InferLocals,
     ) -> Option<ElementType> {
+        // `a[0..3]` is a view, also when it has one index for each dimension of `a`.
+        let is_a_range = |e: &Expr| matches!(e, Expr::Range(_));
+        if is_a_range(&ix.index) {
+            return None;
+        }
         let mut indices = 1;
         let mut root = &*ix.base;
         while let Expr::IndexAccess(inner) = root {
+            if is_a_range(&inner.index) {
+                return None;
+            }
             indices += 1;
             root = &*inner.base;
         }
