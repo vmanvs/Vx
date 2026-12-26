@@ -1071,13 +1071,15 @@ pub struct TypeChecker<'a> {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    /// The `let`s with no type whose value is a bare number literal, by name, one set per
-    /// scope in step with `scopes`. Such a variable gets the literal's default type, and a type
+    /// The `let`s with no type whose value is a bare number literal, by variable ID, one set
+    /// per scope in step with `scopes`. Such a variable gets the literal's default type, and a type
     /// error on it says to write the type.
-    pub(crate) literal_typed_lets: Vec<Rc<std::collections::HashSet<String>>>,
-    /// The `let`s with no `mut` whose value is a string literal, by name, with the length of
-    /// the text, one map per scope in step with `scopes`. `==` on such a name compares the text.
-    pub(crate) string_literal_lets: Vec<Rc<std::collections::HashMap<String, usize>>>,
+    pub(crate) literal_typed_lets: Vec<Rc<std::collections::HashSet<crate::syntax::LocalId>>>,
+    /// The `let`s with no `mut` whose value is a string literal, by variable ID, with the length
+    /// of the text, one map per scope in step with `scopes`. `==` on such a variable compares the
+    /// text.
+    pub(crate) string_literal_lets:
+        Vec<Rc<std::collections::HashMap<crate::syntax::LocalId, usize>>>,
     /// The locals the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
     pub(crate) changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
@@ -2088,8 +2090,10 @@ impl<'a> TypeChecker<'a> {
         self.pointer_facts_move_out(name);
         // A closure runs where it is called, so its moves end no tile here.
         if !self.speculating && self.traffic.closure_depth == 0 {
-            let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
-            self.traffic.moved_out.push((name.to_string(), at.0, at.1));
+            if let Some(local) = self.local_of(name) {
+                let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
+                self.traffic.moved_out.push((local, at.0, at.1));
+            }
         }
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
             insert_shared(moved, name);
@@ -3149,7 +3153,6 @@ impl<'a> TypeChecker<'a> {
         self.declare_extent_names(func);
         // A variable that the checker adds to the body gets its ID from this list.
         let outer_locals = std::mem::replace(&mut self.locals, std::mem::take(&mut func.locals));
-        let first_new_local = self.locals.len();
         // Inside a transfer lowering, the raw:: primitives may only touch tiles the
         // transfer was given -- record the parameter names they are allowed to name.
         if self.seam.lowering_edge.is_some() {
@@ -3335,7 +3338,7 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(self.scopes.len(), 1, "a function body left a scope open");
         self.assert_scope_tables_in_step();
         func.locals = std::mem::replace(&mut self.locals, outer_locals);
-        crate::syntax::locals::give_new_ids(func, first_new_local);
+        crate::syntax::locals::give_new_ids(func);
         crate::syntax::locals::check_locals(func);
         // A lowering's body is part of a `transfer`, not a step of the program. The graph is
         // built also inside a probe, because a generic instance made there is not checked again.

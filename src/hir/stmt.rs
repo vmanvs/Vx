@@ -16,9 +16,7 @@ use std::rc::Rc;
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{
-    insert_map_shared, insert_shared, remove_map_shared, remove_shared, BlockUses, StoreHolder,
-};
+use crate::hir::borrow_cx::{BlockUses, StoreHolder};
 use crate::hir::env::{AssignmentTarget, BorrowRecord};
 
 /// The constant values and the scope of each, read before a statement that is a call.
@@ -1026,11 +1024,17 @@ impl<'a> TypeChecker<'a> {
         self.errors.at = prev_statement_span;
     }
 
-    /// The tiles of the value of `let name`. A tensor that the initializer moved, as in
-    /// `let b = id(a)`, is gone before them.
-    fn place_for_let(&mut self, name: &str, ty: &Type, context: &str, span: &Span) {
+    /// The tiles of the value of a `let`, held by its local `holder`. A tensor that the
+    /// initializer moved, as in `let b = id(a)`, is gone before them.
+    fn place_for_let(
+        &mut self,
+        holder: crate::syntax::LocalId,
+        ty: &Type,
+        context: &str,
+        span: &Span,
+    ) {
         self.end_moved_tiles();
-        let prev = self.traffic.tile_holder.replace(name.to_string());
+        let prev = self.traffic.tile_holder.replace(holder);
         self.check_type_placement(ty, context, span);
         self.traffic.tile_holder = prev;
     }
@@ -1097,7 +1101,7 @@ impl<'a> TypeChecker<'a> {
         self.let_closure = matches!(&*expr, Expr::Closure(_)).then_some(*span);
         let prev_holder = self.traffic.tile_holder.take();
         if matches!(&*expr, Expr::Transfer(_)) {
-            self.traffic.tile_holder = Some(name.to_string());
+            self.traffic.tile_holder = Some(declared);
         }
         // The parser's `let` for the sum in `let r = (v + w)[1]` holds what was the base of an
         // index. Reading an index does not move its base, so `v` and `w` stay usable.
@@ -1186,7 +1190,7 @@ impl<'a> TypeChecker<'a> {
             }
             // Capacity: a placed tensor annotation must fit its memory space.
             if !memory_already_recorded {
-                self.place_for_let(name, ann, &context, span);
+                self.place_for_let(declared, ann, &context, span);
             }
             self.shadow_borrows(name);
             let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
@@ -1198,7 +1202,7 @@ impl<'a> TypeChecker<'a> {
             // only in the initializer -- the ordinary spelling -- escaped capacity admission,
             // element-type admission, and the working set.
             if !memory_already_recorded {
-                self.place_for_let(name, &ty, &context, span);
+                self.place_for_let(declared, &ty, &context, span);
             }
             self.shadow_borrows(name);
             // A reference is valid no longer than the variable that holds it. So `alias` in
@@ -1223,10 +1227,8 @@ impl<'a> TypeChecker<'a> {
                 .literal_typed_lets
                 .last_mut()
                 .expect("a `let` is in a scope");
-            if from_literal {
-                insert_shared(here, name.as_ref());
-            } else {
-                remove_shared(here, name.as_ref());
+            if from_literal && !here.contains(&local) {
+                Rc::make_mut(here).insert(local);
             }
             ty
         };
@@ -1239,9 +1241,9 @@ impl<'a> TypeChecker<'a> {
             .last_mut()
             .expect("a `let` is in a scope");
         if let Some(len) = text_len {
-            insert_map_shared(here, name.as_ref(), len);
-        } else {
-            remove_map_shared(here, name.as_ref());
+            if here.get(&declared) != Some(&len) {
+                Rc::make_mut(here).insert(declared, len);
+            }
         }
 
         // The region's device has to represent what the body builds. A type annotation, or a
@@ -1348,11 +1350,17 @@ impl<'a> TypeChecker<'a> {
         let recorded = !*_is_mut || crate::hir::prover::is_modelled(&value);
         let a_call = matches!(value, Expr::FunctionCall(_) | Expr::MethodCall(_))
             && !self.calls_a_function_without_invariant(&value);
+        // The variable that this `let` declares, as a use of it.
+        let this = IdentifierExpr {
+            local: Some(declared),
+            name: name.clone(),
+            span: Span::default(),
+        };
         // `let x = y` of a struct copies the facts of `y`. A number has the fact `x == y`.
         let struct_copy = match &value {
-            Expr::Identifier(from) if self.is_a_struct_variable(name) => Some(hir::prover::Var {
+            Expr::Identifier(from) if self.is_a_struct_variable(&this) => Some(hir::prover::Var {
                 name: from.name.clone(),
-                local: from.local.or_else(|| self.local_of(&from.name)),
+                local: self.local_of_use(from),
             }),
             _ => None,
         };
@@ -1362,7 +1370,7 @@ impl<'a> TypeChecker<'a> {
                 name: name.clone(),
                 span: Span::default(),
             });
-            let ty = self.lookup(name.as_ref()).map(|(t, _)| t.clone());
+            let ty = self.lookup_local(&this).map(|(t, _)| t.clone());
             if let Some(ty) = ty {
                 let facts = self.facts_of_a_struct_literal(&place, &ty, &value);
                 self.add_facts(facts);
@@ -1456,9 +1464,9 @@ impl<'a> TypeChecker<'a> {
         facts
     }
 
-    /// Whether the variable `name` holds a struct, also through a reference.
-    fn is_a_struct_variable(&self, name: &str) -> bool {
-        let ty = match self.lookup(name) {
+    /// Whether the variable `var` holds a struct, also through a reference.
+    fn is_a_struct_variable(&self, var: &IdentifierExpr) -> bool {
+        let ty = match self.lookup_local(var) {
             Some((Type::Borrow { inner, .. }, _)) => (**inner).clone(),
             Some((ty, _)) => ty.clone(),
             None => return false,
@@ -1473,13 +1481,13 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn a_call_that_changes_an_argument(&self, value: &Expr) -> bool {
         matches!(value, Expr::FunctionCall(c)
         if c.args.iter().enumerate().any(|(i, a)| {
-            self.call_may_change_argument(a) && !self.parameter_is_shared(&c.name, i)
+            self.call_may_change_argument(a) && !self.parameter_is_shared(c, i)
         }))
     }
 
-    /// Whether the parameter `i` of the function `name` is a `&`.
-    fn parameter_is_shared(&self, name: &crate::symbol::Symbol, i: usize) -> bool {
-        self.declared_callee(name)
+    /// Whether the parameter `i` of the function that `call` calls is a `&`.
+    fn parameter_is_shared(&self, call: &FunctionCallExpr, i: usize) -> bool {
+        self.declared_callee(call)
             .and_then(|(params, _, _)| params.get(i))
             .is_some_and(|(_, ty)| matches!(ty, Type::Borrow { is_mut: false, .. }))
     }
@@ -1611,7 +1619,7 @@ impl<'a> TypeChecker<'a> {
         let Expr::FunctionCall(call) = crate::syntax::bare_unsafe_value(call) else {
             return;
         };
-        let Some((params, return_type, ensures)) = self.declared_callee(&call.name) else {
+        let Some((params, return_type, ensures)) = self.declared_callee(call) else {
             return;
         };
         if ensures.is_empty() || params.len() != call.args.len() {
@@ -1698,7 +1706,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let read_before_a_change = self.variables_read_before_a_change(value);
-        let Some((params, return_type, ensures)) = self.declared_callee(&call.name) else {
+        let Some((params, return_type, ensures)) = self.declared_callee(call) else {
             return;
         };
         let changed: Vec<_> = call
@@ -2880,7 +2888,7 @@ impl<'a> TypeChecker<'a> {
                 self.check_broadcast_not_written(place, "this compound assignment changes", &span);
                 return false;
             }
-            let declared = self.local_of(name);
+            let declared = self.local_of_use(id);
             let view_of = match declared.and_then(|l| self.borrow.declared_views.get(&l)) {
                 Some(owner) => Some(format!("A `let` made `{name}` a view of `{owner}`")),
                 None => self
@@ -4630,7 +4638,7 @@ impl<'a> TypeChecker<'a> {
                     span: c.span,
                 });
                 calls.count += 1;
-                let callee = self.declared_callee(&c.name);
+                let callee = self.declared_callee(c);
                 // Keep the declared scalar type after replacing a call with a fresh name.
                 let result = match callee.map(|(_, ret, _)| ret) {
                     Some(Type::Scalar(ty))
@@ -4790,12 +4798,14 @@ impl<'a> TypeChecker<'a> {
     #[allow(clippy::type_complexity)]
     fn declared_callee(
         &self,
-        name: &crate::symbol::Symbol,
+        call: &FunctionCallExpr,
     ) -> Option<(&[(crate::symbol::Symbol, Type)], &Type, &[Expr])> {
         // A parameter or a `let` of this name hides the function, and the call goes through it.
-        if self.lookup(name).is_some() {
+        // Such a call holds that variable, so this needs no scope.
+        if call.local.is_some() {
             return None;
         }
+        let name = &call.name;
         self.env
             .syntax_functions
             .get(name.as_ref())
@@ -4864,7 +4874,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 // The declared return type, not a type found in the caller's scope: a caller
                 // name can hide a callee parameter of another type.
-                Expr::FunctionCall(c) => Some(checker.declared_callee(&c.name)?.1.clone()),
+                Expr::FunctionCall(c) => Some(checker.declared_callee(c)?.1.clone()),
                 _ => None,
             }
         }
