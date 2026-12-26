@@ -89,14 +89,14 @@ def state(name, path, old, new):
     got = set()
     for mode, args in MODES.items():
         rc, out = sh([VXC, PASS] + args + ["--action", "emit-mlir"])
-        for m in re.finditer(r"Error\[(\w+)\] at \S+?:(\d+):\d+", out):
-            got.add((mode, "fits", m[1], lines[int(m[2]) - 1].strip()))
-        if rc and "Error[" not in out: got.add((mode, "fits", "crash", out[-300:]))
+        for m in re.finditer(r"Error(?:\[(\w+)\])? at \S+?:(\d+):\d+", out):
+            got.add((mode, "fits", str(m[1]), lines[int(m[2]) - 1].strip()))
+        if rc and "Error" not in out: got.add((mode, "fits", "crash", out[-300:]))
         n = len(set(re.findall(r"func\.func (?:private )?@(give_back\$[^(]*)\(", sh([VXC, "/tmp/copies.vx"] + args + ["--action", "emit-mlir"])[1])))
         if n != 1: got.add((mode, "copies of give_back", n))
         if mode == "legacy": continue
         rc, out = sh([VXC, FAIL] + args)
-        seen = {int(m[2]): m[1] for m in re.finditer(r"Error\[(\w+)\] at \S+?:(\d+):\d+", out)}
+        seen = {int(m[2]): m[1] for m in re.finditer(r"Error(?:\[(\w+)\])? at \S+?:(\d+):\d+", out)}
         for i, l in enumerate(fail_lines):
             if "// CHECK: Error" in l and seen.get(i + 2) != "E3003":
                 got.add((mode, "does not fit", str(seen.get(i + 2)), fail_lines[i + 1].strip()))

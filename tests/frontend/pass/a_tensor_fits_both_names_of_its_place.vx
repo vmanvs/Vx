@@ -99,7 +99,9 @@ struct Holder {
 }
 
 fn struct_field() -> void {
-  let h = Holder { t: unsafe { Tensor<f32, [4], Memory::HBM>::uninit() } };
+  let h = Holder {
+    t: unsafe { Tensor<f32, [4], Memory::HBM>::uninit() }
+  };
 }
 
 fn takes_pinned(t : Pinned<Tensor<f32, [4]>, Topology::Gpu>) -> i32 {
