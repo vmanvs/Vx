@@ -94,6 +94,14 @@ fn variable_in_a_match(n : i32) -> void {
   }
 }
 
+struct Holder {
+  t : Tensor<f32, [4], Memory::HBM>,
+}
+
+fn struct_field() -> void {
+  let h = Holder { t: unsafe { Tensor<f32, [4], Memory::HBM>::uninit() } };
+}
+
 fn takes_pinned(t : Pinned<Tensor<f32, [4]>, Topology::Gpu>) -> i32 {
   return 1;
 }

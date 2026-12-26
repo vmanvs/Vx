@@ -70,7 +70,7 @@ lines = src.split("\n")
 fail_lines = open(FAIL).read().split("\n")
 # The copies of `give_back`, in a program with no call that a break refuses.
 copies = src.replace("  return length(&c);", "  return 1;")
-for fn in ("variables", "pinned_argument", "device_with_host_memory", "pointer_argument", "function_argument", "asks_for_the_topology", "arguments"):
+for fn in ("variables", "pinned_argument", "device_with_host_memory", "pointer_argument", "function_argument", "struct_field", "asks_for_the_topology", "arguments"):
     copies, n = re.subn(rf"^fn {fn}\(.*?^}}\n", "", copies, flags=re.M | re.S)
     assert n == 1, fn
 assert copies != src
@@ -114,11 +114,24 @@ def state(name, path, old, new):
     for f in (PASS, FAIL, LIB):
         rc, out = sh(["cargo", "test", "--release", "--workspace", "--test", "integration_test", "frontend"]) if f == PASS and path is None else (0, "")
         if rc: got.add(("suite", out[-3000:]))
+    if name == "CLEAN" or name.startswith("BREAK 11"): programs(name)
     print(f"== {name}: {len(got)} failures")
     for g in sorted(got, key=str): print("  ", *g, sep=" | ")
     sys.stdout.flush()
     return got
 
+PROGRAMS = {"kernel": 'fn first(t : &Tensor<i32, [?], Memory::HBM>) on Topology::Device -> i32 {\n  return t[0];\n}\n\npub fn kernel(t : &Tensor<i32, [?], Memory::HBM>, out : &mut Tensor<i32, [?], Memory::HBM>) -> void {\n  spawn on(Topology::Device) {\n    out[0] = first(t);\n  }\n  return;\n}\n\nfn main() -> i32 {\n  let t = transfer(Tensor<i32, [8]>::fill(3), Memory::HBM);\n  let mut out = transfer(Tensor<i32, [1]>::fill(0), Memory::HBM);\n  kernel(&t, &mut out);\n  let o = transfer(out, Memory::CPU_DRAM);\n  return o[0];\n}\n', "small": 'fn first(y : &Tensor<f32, [?], Memory::HBM>) -> i32 {\n  return 0;\n}\n\nfn main() -> i32 {\n  let y = transfer(Tensor<f32, [8]>::fill(1.0), Memory::HBM);\n  print(first(&y));\n  return 0;\n}\n', "struct": 'Memory CPU_DRAM {}\nMemory HBM {\n  within: Memory::CPU_DRAM, capacity: 1 GiB, managed: explicit, scope: device\n}\nTopology Device {\n  arch: nvptx64,\n  memory: Memory::HBM,\n  visible: [Memory::HBM],\n  transfer Memory::CPU_DRAM -> Memory::HBM : 10\n}\n\nstruct Holder {\n  t : Tensor<f32, [4], Memory::HBM>,\n}\n\nfn main() -> i32 {\n  let _h = Holder { t: unsafe { Tensor<f32, [4], Memory::HBM>::uninit() } };\n  return 0;\n}\n'}
+FLEET = ["--host", "default", "--machine", "fleet/h100-sxm.vx"]
+BOOK = "tests/optimizations/pass/book_gpu_rows_from_a_distinct_tensor.vx"
+def programs(when):
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    for n, text in PROGRAMS.items():
+        open(f"/tmp/{n}.vx", "w").write(text)
+    for n, f, fleet in (("kernel", "/tmp/kernel.vx", FLEET), ("small", "/tmp/small.vx", FLEET), ("struct", "/tmp/struct.vx", []), ("book", BOOK, FLEET)):
+        for j in ([], ["-j", "1"], ["-j", "2"], ["-j", "4"]):
+            rc, out = sh([VXC, f] + fleet + j)
+            print("PROGRAM", when, n, j, "exit", rc, "|", " / ".join([l for l in out.splitlines() if l.strip()][-3:])[:400])
+    sys.stdout.flush()
 res = {}
 try:
     for b in BREAKS: res[b[0]] = state(*b)
