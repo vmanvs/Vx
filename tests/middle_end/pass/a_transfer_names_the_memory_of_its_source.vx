@@ -37,11 +37,13 @@
 // `Topology::HostDev` declares the memory of the CPU, so its tensors are not on
 // a device: a transfer names no source, and the program calls no device copy.
 // CHECK-LABEL: func.func @host_device_to_the_gpu(
+// CHECK: "vx.transfer"(
 // CHECK-NOT: source_topology
-// CHECK: "vx.transfer"({{.*}}space = "HBM"
+// CHECK-SAME: space = "HBM"
 // CHECK-LABEL: func.func @host_device_to_the_cpu(
+// CHECK: "vx.transfer"(
 // CHECK-NOT: source_topology
-// CHECK: "vx.transfer"({{.*}}space = "CPU_DRAM"
+// CHECK-SAME: space = "CPU_DRAM"
 //
 // CHECK-LABEL: func.func @borrowed(
 // CHECK: source_topology = [[HBM]] : i32, space = "OtherHBM"

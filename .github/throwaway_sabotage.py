@@ -42,16 +42,17 @@ MODES = {"default": [], "-j 2": ["-j", "2"], "legacy": ["--legacy-codegen"]}
 # The checks of each prefix as units: (function, its label, the check lines, the next label).
 units, captures = {"CHECK": [], "LLVM": []}, []
 for prefix in units:
-    lines = [l for l in open(VX, encoding="utf-8").read().splitlines() if re.match(rf"// {prefix}(-LABEL|-NOT)?:", l)]
+    lines = [l for l in open(VX, encoding="utf-8").read().splitlines() if re.match(rf"// {prefix}(-LABEL|-NOT|-SAME)?:", l)]
     labels = [i for i, l in enumerate(lines) if "-LABEL" in l]
     for n, i in enumerate(labels):
         after = labels[n + 1] if n + 1 < len(labels) else len(lines)
         name = re.search(r"@(\w+)", lines[i])[1]
         body, held = lines[i + 1:after], []
         nxt = [lines[after]] if after < len(lines) else []
-        for l in body:
+        for l, following in zip(body, body[1:] + [""]):
             held.append(l)
-            if "-NOT" not in l:
+            # The checks around a NOT line only mean something together.
+            if "-NOT" not in l and "-NOT" not in following:
                 units[prefix].append((name, lines[i], held, nxt))
                 held = []
         if held:
