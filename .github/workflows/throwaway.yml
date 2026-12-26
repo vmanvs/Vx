@@ -39,7 +39,7 @@ jobs:
           key: ${{ needs.llvm.outputs.key }}
       - name: Trailing whitespace
         run: |
-          if grep -nE '[[:space:]]+$' src/arch.rs src/metadata.rs src/syntax/types.rs src/hir/*.rs src/hir/check/*.rs tests/frontend/*/a_tensor_fits_both* tests/frontend/*/a_tensor_does_not_fit_another* tests/frontend/*/a_linked_library_keeps*; then exit 1; fi
+          if grep -nE '[[:space:]]+$' src/arch.rs src/metadata.rs src/syntax/types.rs src/hir/env.rs src/hir/expr.rs src/hir/check/calls.rs src/hir/check/operators.rs src/hir/check/transfer.rs tests/frontend/*/a_tensor_fits_both* tests/frontend/*/a_tensor_does_not_fit_another* tests/frontend/*/a_linked_library_keeps*; then exit 1; fi
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: vx-format

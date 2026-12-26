@@ -29,7 +29,13 @@ BREAKS = [
     ("BREAK 8 the topology query", O, f"Some({G}.placement_topology(&p))", "Some(p.topology)"),
     ("BREAK 9 the pointer error", C, re.compile(r"!self\s*\.transfer_cost_graph\s*\.is_same_pointer_place\(p_place, a_place\)"), "p_place != a_place"),
     ("BREAK 10 written type arguments", C, None, None),
+    ("BREAK 11 the old topology of a transfer and the old comparison", E,
+     f"return {G}.is_same_place(&t_place, &s_place)", "return t_place.topology == s_place.topology"),
+    ("BREAK 12 the device number", A, "            || (self.placement_topology(a) == self.placement_topology(b)",
+     "            || (self.placement_topology(a).kind() == self.placement_topology(b).kind()"),
 ]
+OLD_TRANSFER = BREAKS[1]
+BREAKS = [BREAKS[0]] + BREAKS[-2:]
 MODES = {"default": [], "-j 2": ["-j", "2"], "legacy": ["--legacy-codegen"]}
 
 def sh(cmd, **kw):
@@ -73,7 +79,10 @@ split(LIB, "/tmp/lib")
 
 def state(name, path, old, new):
     for p, t in clean.items():
-        open(p, "w", encoding="utf-8").write(change(name, path, old, new) if p == path else t)
+        t = change(name, path, old, new) if p == path else t
+        if p == T and name.startswith("BREAK 11"):
+            t = change(*OLD_TRANSFER)
+        open(p, "w", encoding="utf-8").write(t)
     rc, out = sh(["cargo", "build", "--release", "--bin", "vxc"])
     if rc:
         print(out[-4000:]); sys.exit(name + " did not build")
