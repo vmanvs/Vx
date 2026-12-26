@@ -1,207 +1,78 @@
-name: Throwaway verify freeze diagnostic paths
+name: Throwaway check of the two names of a place
 
 on:
   push:
-    branches: [ probe/consteval-timing ]
+    branches: ['probe/consteval-timing']
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
 
 jobs:
   llvm:
-    name: Build LLVM
     runs-on: ubuntu-26.04
     timeout-minutes: 360
     outputs:
       key: ${{ steps.llvm.outputs.key }}
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Build LLVM if the cache does not have it
-        id: llvm
+      - uses: actions/checkout@v7
+      - id: llvm
         uses: ./.github/actions/build-own-llvm
         with:
           restore: 'false'
 
   verify:
-    name: Verify freeze diagnostic paths
     needs: llvm
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Check clean git tree and trailing whitespace
-        run: |
-          status="$(git status --porcelain)"
-          if [ -n "$status" ]; then
-            echo "Dirty checkout:"
-            echo "$status"
-            exit 1
-          fi
-          python3 - <<'PY'
-          from pathlib import Path
-          for p in ["utils/memalg/freeze.py", "utils/memalg/test_freeze.py"]:
-              for i, line in enumerate(Path(p).read_text(encoding="utf-8").splitlines(), 1):
-                  assert not line.endswith((" ", "\t")), f"trailing whitespace at {p}:{i}"
-          print("Clean tree and zero trailing whitespace in freeze.py / test_freeze.py")
-          PY
-
-      - name: Run Python unit tests
-        run: |
-          python3 -m unittest discover -v -s utils/memalg -p 'test_*.py'
-          python3 -m unittest discover -v -s utils/campaign -p 'test_*.py'
-          python3 -m unittest discover -v -s scripts/tools -p 'test_*.py'
-
-      - name: Install Rust
-        uses: ./.github/actions/install-rust
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ needs.llvm.outputs.key }}-test
           save-if: 'false'
-
-      - name: Use our own LLVM
-        uses: ./.github/actions/use-own-llvm
+      - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
-
-      - name: Build release vxc
-        run: cargo build --release --bin vxc
-
-      - name: Run two-folder issue repro
+      - name: Trailing whitespace
         run: |
-          python3 - <<'PY'
-          import json, sys, tempfile
-          sys.path.insert(0, "utils/memalg")
-          import freeze
-
-          with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
-              r1 = freeze.harvest("target/release/vxc", "fleet/h100-sxm.vx", 16384, "SMEM", d1)
-              r2 = freeze.harvest("target/release/vxc", "fleet/h100-sxm.vx", 16384, "SMEM", d2)
-              s1 = json.dumps(r1, sort_keys=True)
-              s2 = json.dumps(r2, sort_keys=True)
-              assert s1 == s2, f"records differ:\n{s1}\nvs\n{s2}"
-              assert r1["verdict"] == "rejected", r1["verdict"]
-              assert len(r1["diagnostics"]) > 0, r1["diagnostics"]
-              assert r1["file"] == "probe_16384_SMEM.vx", r1["file"]
-              files = [d.get("file") for d in r1["diagnostics"]]
-              assert all(f == "probe_16384_SMEM.vx" for f in files), files
-              assert d1 not in s1 and d2 not in s2, "temp dir leaked into JSON"
-              print(f"Two-folder repro PASS: verdict={r1['verdict']}, diagnostics={len(r1['diagnostics'])}, files={files}")
-          PY
-
-      - name: Run full freeze.py --verify with real vxc
+          if grep -nE '[[:space:]]+$' src/arch.rs src/metadata.rs src/syntax/types.rs src/hir/*.rs src/hir/check/*.rs tests/frontend/*/a_tensor_fits_both* tests/frontend/*/a_tensor_does_not_fit_another* tests/frontend/*/a_linked_library_keeps*; then exit 1; fi
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: vx-format
         run: |
-          OUT="$RUNNER_TEMP/freeze_out"
-          rm -rf "$OUT"
-          python3 utils/memalg/freeze.py --vxc target/release/vxc --out "$OUT" --verify | tee "$RUNNER_TEMP/freeze_stdout.txt"
-          grep -q "reproducible: 241 cells byte-identical across processes" "$RUNNER_TEMP/freeze_stdout.txt"
-          python3 - "$OUT" "$RUNNER_TEMP" "$RUNNER_TEMP/freeze_stdout.txt" <<'PY'
-          import json, os, re, sys
-          from pathlib import Path
-
-          out_dir = Path(sys.argv[1])
-          runner_temp = sys.argv[2]
-          stdout = Path(sys.argv[3]).read_text(encoding="utf-8")
-          m = re.search(r"rejected\s*:\s*(\d+)", stdout)
-          assert m, f"missing rejected count in stdout:\n{stdout}"
-          rejected = int(m.group(1))
-          assert rejected > 0, f"expected rejected > 0, got {rejected}"
-
-          json_files = sorted(p for p in out_dir.iterdir() if p.suffix == ".json")
-          assert len(json_files) == 241, f"expected 241 json files, got {len(json_files)}"
-          leaks = []
-          harvest_errors = []
-          diag_count = 0
-          for p in json_files:
-              text = p.read_text(encoding="utf-8")
-              if runner_temp in text:
-                  leaks.append(p.name)
-              if "harvest_error" in text:
-                  harvest_errors.append(p.name)
-              if p.name != "INDEX.json":
-                  data = json.loads(text)
-                  pred = data["prediction"]
-                  for d in pred.get("diagnostics", []):
-                      diag_count += 1
-                      if "file" in d:
-                          assert d["file"] == pred["file"], f"{p.name}: diag file {d['file']!r} != {pred['file']!r}"
-          assert not leaks, f"temp path leaked into: {leaks[:5]}"
-          assert not harvest_errors, f"harvest_error found in: {harvest_errors[:5]}"
-          print(f"Full verify checks PASS: 241 files, {rejected} rejected cells, {diag_count} diagnostics checked, 0 leaks, 0 harvest_errors")
-          PY
-
-      - name: Run real-vxc and unit-test sabotage checks on temp copies
+          cargo build --release --bin vx-format
+          ./target/release/vx-format --check tests/frontend/pass/a_tensor_fits_both_names_of_its_place.vx tests/frontend/fail/a_tensor_does_not_fit_another_place.vx tests/frontend/fail/a_linked_library_keeps_the_gpu_of_a_parameter.vx
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Build
         run: |
-          status="$(git status --porcelain)"
-          test -z "$status"
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+      - name: All tests
+        run: cargo test --release --workspace --no-fail-fast
 
-          # 1. Build a sabotaged copy of freeze.py in RUNNER_TEMP (tree stays clean)
-          SAB_DIR="$RUNNER_TEMP/memalg_sab"
-          rm -rf "$SAB_DIR"
-          mkdir -p "$SAB_DIR"
-          cp utils/memalg/freeze.py "$SAB_DIR/freeze.py"
-          cp utils/memalg/test_freeze.py "$SAB_DIR/test_freeze.py"
-          python3 - "$SAB_DIR/freeze.py" <<'PY'
-          import sys
-          from pathlib import Path
-          p = Path(sys.argv[1])
-          src = p.read_text(encoding="utf-8")
-          old = 'for entry in [rec, *rec["diagnostics"]]:'
-          new = 'for entry in [rec]:'
-          assert src.count(old) == 1, f"expected 1 occurrence of {old!r}"
-          p.write_text(src.replace(old, new, 1), encoding="utf-8")
-          PY
-
-          # 2. Sabotaged unit tests must fail on the two expected tests
-          set +e
-          python3 -m unittest discover -v -s "$SAB_DIR" -p 'test_*.py' > "$RUNNER_TEMP/sab_unit.txt" 2>&1
-          unit_rc=$?
-          set -e
-          cat "$RUNNER_TEMP/sab_unit.txt"
-          test "$unit_rc" -ne 0
-          grep -q "FAIL: test_each_diagnostic_names_the_probe_without_its_folder" "$RUNNER_TEMP/sab_unit.txt"
-          grep -q "FAIL: test_two_folders_give_the_same_record" "$RUNNER_TEMP/sab_unit.txt"
-
-          # 3. Sabotaged two-folder repro must differ on diagnostics[].file
-          python3 - "$SAB_DIR" <<'PY'
-          import json, sys, tempfile
-          sys.path.insert(0, sys.argv[1])
-          import freeze
-
-          with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
-              r1 = freeze.harvest("target/release/vxc", "fleet/h100-sxm.vx", 16384, "SMEM", d1)
-              r2 = freeze.harvest("target/release/vxc", "fleet/h100-sxm.vx", 16384, "SMEM", d2)
-              assert r1["file"] == r2["file"] == "probe_16384_SMEM.vx"
-              assert r1 != r2, "sabotaged two-folder repro unexpectedly matched"
-              diffs = sum(1 for a, b in zip(r1["diagnostics"], r2["diagnostics"]) if a.get("file") != b.get("file"))
-              assert diffs == len(r1["diagnostics"]) > 0, (diffs, r1["diagnostics"], r2["diagnostics"])
-              print(f"Sabotaged two-folder repro caught: {diffs} diagnostics differ on file")
-          PY
-
-          # 4. Sabotaged freeze.py --verify must fail with NOT REPRODUCIBLE matching rejected count
-          SAB_OUT="$RUNNER_TEMP/freeze_sab_out"
-          rm -rf "$SAB_OUT"
-          set +e
-          python3 "$SAB_DIR/freeze.py" --vxc target/release/vxc --out "$SAB_OUT" --verify > "$RUNNER_TEMP/sab_verify.txt" 2>&1
-          sab_rc=$?
-          set -e
-          cat "$RUNNER_TEMP/sab_verify.txt"
-          test "$sab_rc" -ne 0
-          python3 - "$RUNNER_TEMP/sab_verify.txt" <<'PY'
-          import re, sys
-          from pathlib import Path
-          text = Path(sys.argv[1]).read_text(encoding="utf-8")
-          m_rej = re.search(r"rejected\s*:\s*(\d+)", text)
-          m_mis = re.search(r"NOT REPRODUCIBLE:\s*(\d+) of 241 cells differ across runs", text)
-          assert m_rej and m_mis, f"expected rejected and NOT REPRODUCIBLE lines in:\n{text}"
-          rej = int(m_rej.group(1))
-          mis = int(m_mis.group(1))
-          assert mis >= rej > 0, f"mismatch {mis} < rejected {rej}"
-          print(f"Sabotaged real freeze --verify caught: {mis} of 241 cells differed (rejected={rej})")
-          PY
+  sabotage:
+    needs: llvm
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Break one thing at a time
+        run: |
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+          python3 -u .github/throwaway_sabotage.py
+          git diff --exit-code src

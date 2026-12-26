@@ -1716,6 +1716,22 @@ impl<'a> TypeChecker<'a> {
         found
     }
 
+    /// The index of the open scope that declares the variable of the use `id`, found by its ID.
+    /// A use with no ID finds the nearest scope with its name. It asserts as `lookup_local` does.
+    pub(crate) fn scope_of_use(&self, id: &IdentifierExpr) -> Option<usize> {
+        let Some(l) = id.local else {
+            return self.scope_of(id.name.as_ref());
+        };
+        let found = (self.scopes.iter())
+            .rposition(|s| s.get(&id.name).is_some_and(|v| v.of_local(l).is_some()));
+        assert!(
+            found.is_some(),
+            "the use of `{}` names local {l:?}, which no open scope declares",
+            id.name
+        );
+        found
+    }
+
     /// The local that the use `id` names: its own local, or the nearest variable of its name
     /// for a use with no local. It asserts as `lookup_local` does.
     pub(crate) fn local_of_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
@@ -2083,17 +2099,25 @@ impl<'a> TypeChecker<'a> {
     /// closed. What was left was a name that was neither defined nor moved, reported as an
     /// undefined variable two lines after its own declaration.
     pub fn consume(&mut self, name: &str) {
-        let Some(scope) = self.scope_of(name) else {
+        self.consume_use(&IdentifierExpr::new(name.into(), Span::default()));
+    }
+
+    /// The move of the variable that the use `id` names, found by its ID. The set of moved
+    /// variables of its scope still holds names.
+    pub(crate) fn consume_use(&mut self, id: &IdentifierExpr) {
+        let name = id.name.as_ref();
+        let (Some(scope), Some(local)) = (self.scope_of_use(id), self.local_of_use(id)) else {
             return;
         };
-        self.drops_note_move(name, false);
-        self.pointer_facts_move_out(name);
+        self.drops_note_move_of(name, local, false);
+        self.pointer_facts_move_out(crate::hir::prover::Var {
+            name: id.name.clone(),
+            local: Some(local),
+        });
         // A closure runs where it is called, so its moves end no tile here.
         if !self.speculating && self.traffic.closure_depth == 0 {
-            if let Some(local) = self.local_of(name) {
-                let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
-                self.traffic.moved_out.push((local, at.0, at.1));
-            }
+            let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
+            self.traffic.moved_out.push((local, at.0, at.1));
         }
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
             insert_shared(moved, name);
@@ -2239,7 +2263,10 @@ impl<'a> TypeChecker<'a> {
                 .moved_without_a_drop_note
                 .insert((local, place.clone()));
         }
-        self.pointer_facts_move_out(root);
+        self.pointer_facts_move_out(crate::hir::prover::Var {
+            name: root.into(),
+            local: Some(local),
+        });
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
             insert_shared(moved, &place);
         }
@@ -2311,8 +2338,15 @@ impl<'a> TypeChecker<'a> {
         concrete_ty: &Type,
         mapping: &mut std::collections::HashMap<crate::symbol::Symbol, Type>,
     ) -> bool {
+        // `Memory::HBM` and the topology that owns it are one place, so they also bind one type.
+        let generic_ty = self
+            .transfer_cost_graph
+            .with_complete_placements(generic_ty);
+        let concrete_ty = self
+            .transfer_cost_graph
+            .with_complete_placements(concrete_ty);
         let mut temp_mapping = mapping.clone();
-        if self.unify_types_internal(generic_ty, concrete_ty, &mut temp_mapping) {
+        if self.unify_types_internal(&generic_ty, &concrete_ty, &mut temp_mapping) {
             *mapping = temp_mapping;
             true
         } else {
