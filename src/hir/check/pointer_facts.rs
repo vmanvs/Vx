@@ -302,6 +302,19 @@ const ADDRESS_FUNCTIONS: [&str; 11] = [
     "null_mut",
 ];
 
+/// `e`, or the value in it when it is an `unsafe` block with only a value, as
+/// `unsafe { p as *mut T }`. Such a block has the value of that expression.
+fn through_a_value_only_unsafe_block(e: &Expr) -> &Expr {
+    match e {
+        Expr::UnsafeBlock(UnsafeBlockExpr {
+            stmts,
+            ret: Some(r),
+            ..
+        }) if stmts.is_empty() => through_a_value_only_unsafe_block(r),
+        e => e,
+    }
+}
+
 /// The name of the function that the call `name` calls, without its module path and type
 /// arguments. An instance of a generic function is named `offset$i64`.
 /// Whether `e` can name the local `var`. A name with no ID can be any variable of its name.
@@ -872,6 +885,12 @@ impl<'a> TypeChecker<'a> {
                 _ => fresh(self),
             },
             Expr::Borrow(b) => self.pointer_to_a_local(&b.expr, pointee, b.is_mut),
+            // An `unsafe` block with only a value, as `unsafe { p as *mut T }`.
+            Expr::UnsafeBlock(UnsafeBlockExpr {
+                stmts,
+                ret: Some(r),
+                ..
+            }) if stmts.is_empty() => self.pointer_value(r, pointee),
             _ => fresh(self),
         }
     }
@@ -900,6 +919,11 @@ impl<'a> TypeChecker<'a> {
             Expr::Identifier(id) => element_of(&self.lookup_local(id)?.0),
             Expr::StringLiteral(_) => Some(Type::Scalar(ElementType::I8)),
             Expr::AsCast(c) => element_of(&c.target_ty),
+            Expr::UnsafeBlock(UnsafeBlockExpr {
+                stmts,
+                ret: Some(r),
+                ..
+            }) if stmts.is_empty() => self.element_type_of(r),
             _ => None,
         }
     }
@@ -973,18 +997,19 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `let name = init` declared the candidate `name`. It is an owner when it holds a value, and
-    /// `init` calls a function with no argument that can free memory, as `Vec<i64>::new()` does.
-    /// A call reaches the memory of its caller only through its arguments, so the value owns only
-    /// new memory.
-    pub(crate) fn pointer_facts_note_an_owner(&mut self, name: &str, init: &Expr) {
+    /// `let name = init` declared the candidate `name`, and `binder` is a use of that variable. It
+    /// is an owner when it holds a value, and `init` calls a function with no argument that can
+    /// free memory, as `Vec<i64>::new()` does. A call reaches the memory of its caller only through
+    /// its arguments, so the value owns only new memory.
+    pub(crate) fn pointer_facts_note_an_owner(&mut self, binder: &IdentifierExpr, init: &Expr) {
+        let name = binder.name.as_ref();
         if !self.pointer_function.owner_candidates.contains(name) {
             return;
         }
         let Expr::FunctionCall(fc) = init else {
             return;
         };
-        let holds_a_value = self.lookup(name).is_some_and(|(t, _)| {
+        let holds_a_value = self.lookup_local(binder).is_some_and(|(t, _)| {
             !matches!(
                 t,
                 Type::Pointer(..)
@@ -1029,10 +1054,15 @@ impl<'a> TypeChecker<'a> {
         self.type_can_free(ty, depth) || parts.iter().any(|t| self.type_can_point(t, depth + 1))
     }
 
-    /// The value of `init` for the variable `name`, when `name` is a raw pointer. Computed before
-    /// the facts about `name` are dropped, because `init` can use the old value.
-    pub(crate) fn pointer_value_for(&mut self, name: &str, init: &Expr) -> Option<PointerValue> {
-        match self.lookup(name).map(|(t, _)| t.clone()) {
+    /// The value of `init` for the variable of the use `target`, when it is a raw pointer.
+    /// Computed before the facts about the variable are dropped, because `init` can use the old
+    /// value.
+    pub(crate) fn pointer_value_for(
+        &mut self,
+        target: &IdentifierExpr,
+        init: &Expr,
+    ) -> Option<PointerValue> {
+        match self.lookup_local(target).map(|(t, _)| t.clone()) {
             Some(Type::Pointer(pointee, ..)) => {
                 let v = self.pointer_value(init, Some(&pointee));
                 Some(self.as_pointer_to(init, v, Some(&pointee)))
@@ -1185,6 +1215,7 @@ impl<'a> TypeChecker<'a> {
         if self.pointer_function.ensures.is_empty() || self.speculating {
             return;
         }
+        let value = value.map(through_a_value_only_unsafe_block);
         let returned = match value {
             Some(v) if matches!(self.check_expr_type_probe(v), Type::Pointer(..)) => {
                 let value = self.pointer_value(v, None);
@@ -1372,8 +1403,9 @@ impl<'a> TypeChecker<'a> {
         self.pointer_facts.tasks.retain(|t| running.contains(&t.0));
     }
 
-    /// `let name = f(..)`: the facts of the `ensures` of `f` call its result `name`.
-    pub(crate) fn pointer_facts_name_the_result(&mut self, name: &str, init: &Expr) {
+    /// `let name = f(..)`: the facts of the `ensures` of `f` call its result `name`. `binder` is a
+    /// use of the variable `name`.
+    pub(crate) fn pointer_facts_name_the_result(&mut self, binder: &IdentifierExpr, init: &Expr) {
         let Expr::FunctionCall(fc) = crate::syntax::bare_unsafe_value(init) else {
             return;
         };
@@ -1381,9 +1413,8 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let to = Expr::Identifier(IdentifierExpr {
-            local: self.local_of(name),
-            name: name.into(),
             span: fc.span,
+            ..binder.clone()
         });
         let names = HashMap::from([(from.name, to)]);
         let rename = |e: &mut Expr| *e = crate::hir::prover::substitute_names(e, &names);
@@ -2470,7 +2501,7 @@ impl<'a> TypeChecker<'a> {
             return Some(Vec::new());
         }
         let a_caller_reference = |c: &Self, name: &str| {
-            c.borrow.current_params.contains_key(name)
+            c.current_param(name).is_some()
                 && !c.declared_vars.iter().any(|(v, ..)| v.as_ref() == name)
                 && !c.pointer_function.params_changed.contains(name)
                 && matches!(c.lookup(name), Some((Type::Borrow { .. }, _)))

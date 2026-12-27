@@ -173,9 +173,15 @@ fn comptime_survivor(e: &crate::syntax::IfExpr) -> Option<&[Statement]> {
 /// Whether the body of a `tasks` block has a `return`, `break` or `continue` that leaves it.
 /// The checker puts a wait for the tasks before each one. A wait of a `tasks` block inside
 /// this one also counts.
-pub(crate) fn has_tasks_exit(stmts: &[Statement]) -> bool {
+pub(crate) fn has_tasks_exit(stmts: &[Statement], ret: Option<&Expr>) -> bool {
     let mut found = false;
-    crate::syntax::visit_exprs(stmts, &mut |e| found |= crate::syntax::is_tasks_wait(e));
+    let mut check = |e: &Expr| found |= crate::syntax::is_tasks_wait(e);
+
+    crate::syntax::visit_exprs(stmts, &mut check);
+    if let Some(expr) = ret {
+        crate::syntax::visit_expr(expr, &mut check);
+    }
+
     found
 }
 
@@ -721,6 +727,9 @@ struct Lowerer<'r> {
     /// step-2 refinement (§3.2): a non-mutated scalar keeps a register even under control flow, where
     /// the old function-global rule slotted *every* local. (#230)
     mutated: HashSet<LocalId>,
+    /// Locals written through an index, `x[i] = ..`. For a vector, a lane write gives the local a
+    /// new value, so a vector in this set needs a slot as a local in `mutated` does.
+    index_written: HashSet<LocalId>,
     /// Whether the function has control flow (`if`/`loop`/`for`/`match`/logical op) — the precondition
     /// for the mutated-scalar slot rule above. Distinct from `memory` (which also turns on for an
     /// aggregate param / struct construction to drive the block model): a mutated scalar in a
@@ -845,6 +854,7 @@ impl<'r> Lowerer<'r> {
             ret_void: false,
             materialized: HashSet::new(),
             mutated: HashSet::new(),
+            index_written: HashSet::new(),
             has_control_flow: false,
             place_bindings: HashSet::new(),
             pending_place_write: None,
@@ -1679,10 +1689,15 @@ impl<'r> Lowerer<'r> {
         let needs_slot = match &v.ty {
             LoweredTy::Aggregate(_) => true,
             // Code that lane 0 alone runs keeps each name in a slot, which later code can read.
-            LoweredTy::Scalar(_) | LoweredTy::Ptr | LoweredTy::Vector { .. } => {
+            LoweredTy::Scalar(_) | LoweredTy::Ptr => {
                 materialized
                     || (self.has_control_flow && self.mutated.contains(&local))
                     || self.across.on_lane0
+            }
+            // A lane write `v[i] = x` gives a vector a new value, as `v = ..` does.
+            LoweredTy::Vector { .. } => {
+                let changes = self.mutated.contains(&local) || self.index_written.contains(&local);
+                materialized || (self.has_control_flow && changes) || self.across.on_lane0
             }
             _ => self.memory,
         };
@@ -2197,9 +2212,9 @@ impl<'r> Lowerer<'r> {
                 };
                 let mem_id = crate::arch::memory_space_dispatch_id(&t.space) as u32 as u64;
                 // Where the value is now, which its type says.
-                let source = self
-                    .infer_ast_type(&t.expr)
-                    .map_or(0, |ty| crate::arch::source_topology_id(&ty) as u32);
+                let source = self.infer_ast_type(&t.expr).map_or(0, |ty| {
+                    crate::arch::source_topology_id(&ty, |p| p.space.clone()) as u32
+                });
                 let shared = if t.shared {
                     crate::bytecode::TRANSFER_SHARED
                 } else {
@@ -2853,6 +2868,22 @@ impl<'r> Lowerer<'r> {
                     Binding::Place { .. } => None,
                 }
             }
+            // A bare array literal is a rank-1 tensor of scalar elements, and a nested
+            // initializer list has one dimension per level. This mirrors `lower_array`, so a
+            // match arm's array value names the buffer type it lowers to.
+            Expr::Array(arr) => {
+                let first = arr.initializer_values().first().copied()?;
+                let LoweredTy::Scalar(elem) = self.infer_expr_ty_in(first, locals)? else {
+                    return None;
+                };
+                let shape = arr
+                    .initializer_shape()
+                    .unwrap_or_else(|| vec![arr.elements.len()])
+                    .into_iter()
+                    .map(|n| n.to_string())
+                    .collect();
+                Some(LoweredTy::Tensor { elem, shape })
+            }
             Expr::BinaryOp(b) if b.op == BinaryOp::MatMul => {
                 let LoweredTy::Tensor { elem, shape: ls } =
                     self.infer_expr_ty_in(&b.lhs, locals)?
@@ -2914,6 +2945,16 @@ impl<'r> Lowerer<'r> {
                     Some(LoweredTy::Tensor { shape, .. }) => LoweredTy::Tensor { elem, shape },
                     _ => LoweredTy::Scalar(elem),
                 })
+            }
+            // `Tensor::new`, `Tensor::uninit` and `Tensor::fill` write the whole result type,
+            // placement included, so a match arm can name the buffer type it produces.
+            Expr::FunctionCall(fc)
+                if matches!(
+                    fc.name.as_ref(),
+                    "Tensor::new" | "Tensor::uninit" | "Tensor::fill"
+                ) =>
+            {
+                self.lower_ty_synth(fc.type_args.as_ref()?.first()?)
             }
             Expr::FunctionCall(fc) => {
                 if let Some(h) = crate::syntax::task_join_handle(e) {
@@ -5053,7 +5094,8 @@ impl<'r> Lowerer<'r> {
             across: false,
             max_registers: 0,
         };
-        let exits = kind == crate::syntax::TaskBlockKind::Tasks && has_tasks_exit(&u.stmts);
+        let exits = kind == crate::syntax::TaskBlockKind::Tasks
+            && has_tasks_exit(&u.stmts, u.ret.as_deref());
         if !exits {
             self.region_cancels_on_err = u.cancels_on_err.clone();
             let task = kind == crate::syntax::TaskBlockKind::Spawn;
@@ -7832,9 +7874,12 @@ impl<'r> Lowerer<'r> {
                 what: site.rank_mismatch(),
             });
         }
-        // Every position the two disagree on has to be one the destination leaves open.
+        // Every position the two disagree on has to be one the destination leaves open. An
+        // argument can also bring a run-time extent to a fixed one: the type of the argument names
+        // a variable, and the checker gave the `const` extent of the callee its value.
         for (w, h) in want_shape.iter().zip(have_shape) {
-            if w != h && w != DYN_DIM {
+            let narrows = matches!(site, ExtentSite::Argument) && h == DYN_DIM;
+            if w != h && w != DYN_DIM && !narrows {
                 return Err(Decline::TypeNotModelled {
                     what: site.extent_mismatch(),
                 });
@@ -8202,6 +8247,14 @@ impl<'r> Lowerer<'r> {
                 .ok_or(Decline::Unsupported {
                     what: "a lane index that is not a number",
                 })?;
+                // In a function with branches or loops, the new vector must reach code in other
+                // blocks, and only a slot carries it there.
+                debug_assert!(
+                    !self.has_control_flow || !matches!(self.binding_of(id), Some(Binding::Reg(_))),
+                    "the vector `{}` has a lane write in a function with control flow, \
+                     but it is held in a register and not in a slot",
+                    id.name.as_ref()
+                );
                 let old = self.lower_expr(&ix.base)?;
                 let x = self.lower_value_for(lhs, rhs)?;
                 let new = self.emit_typed(
@@ -9221,6 +9274,7 @@ fn try_lower<'r>(
     let uses = analyze_local_uses(&func.body, &func.locals);
     lw.materialized = uses.materialized;
     lw.mutated = uses.mutated;
+    lw.index_written = uses.index_written;
     lw.place_bindings = uses.place_bindings;
     lw.overlap_clauses = overlap_clauses(func, &lw.mutated);
     // A transfer site copies in the body of its `impl Transfer` lowering. That body's locals live
@@ -9235,6 +9289,7 @@ fn try_lower<'r>(
         }
         lw.materialized.extend(body_uses.materialized);
         lw.mutated.extend(body_uses.mutated);
+        lw.index_written.extend(body_uses.index_written);
     }
     // Control flow drives the block model (entry block + branch skeletons) and is the precondition for
     // slotting a *mutated* scalar (it must cross a block boundary). An aggregate param or a struct
@@ -9561,6 +9616,9 @@ fn expr_constructs_struct(e: &Expr) -> bool {
 struct LocalUses {
     materialized: HashSet<LocalId>,
     mutated: HashSet<LocalId>,
+    /// Locals written through an index, `x[i] = ..`. The scan does not know types, so this holds
+    /// tensors and pointers too. Only a vector needs a slot for it.
+    index_written: HashSet<LocalId>,
     /// Ref-locals realized as symbolic `Binding::Place`s — a `let r = &<lvalue>` whose reference does
     /// not escape. A scalar place (`&x`, empty path — Example A) additionally requires immutability,
     /// read-only use, and an un-materialized base; a field place (`&[mut] p.x` — Example B/C) has no
@@ -9698,6 +9756,7 @@ fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
     let mut scan = BorrowScan {
         uses: &uses,
         mutated: HashSet::new(),
+        index_written: HashSet::new(),
         place_candidates: HashMap::new(),
         raw_borrowed: HashSet::new(),
     };
@@ -9739,6 +9798,7 @@ fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
     LocalUses {
         materialized,
         mutated: scan.mutated,
+        index_written: scan.index_written,
         place_bindings,
     }
 }
@@ -9748,6 +9808,7 @@ fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
 struct BorrowScan<'a> {
     uses: &'a UseLocals,
     mutated: HashSet<LocalId>,
+    index_written: HashSet<LocalId>,
     place_candidates: HashMap<LocalId, Candidate>,
     raw_borrowed: HashSet<LocalId>,
 }
@@ -9789,6 +9850,11 @@ impl BorrowScan<'_> {
                         matches!(&a.rhs, Expr::BinaryOp(b) if matches!(b.op, BinaryOp::MatMul));
                     if let (Expr::Identifier(id), false) = (&a.lhs, fills) {
                         self.mutated.extend(self.uses.of(id));
+                    }
+                    if let Expr::IndexAccess(ix) = &a.lhs {
+                        if let Expr::Identifier(id) = &*ix.base {
+                            self.index_written.extend(self.uses.of(id));
+                        }
                     }
                     self.expr(&a.lhs);
                     self.expr(&a.rhs);

@@ -1,4 +1,4 @@
-name: Throwaway check of the two names of a place
+name: Throwaway check of the default memory of a topology
 
 on:
   push:
@@ -28,8 +28,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ needs.llvm.outputs.key }}-test
@@ -37,42 +35,22 @@ jobs:
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
-      - name: Trailing whitespace
-        run: |
-          if grep -nE '[[:space:]]+$' src/arch.rs src/metadata.rs src/syntax/types.rs src/hir/env.rs src/hir/expr.rs src/hir/check/calls.rs src/hir/check/operators.rs src/hir/check/transfer.rs tests/frontend/*/a_tensor_fits_both* tests/frontend/*/a_tensor_does_not_fit_another* tests/frontend/*/a_linked_library_keeps*; then exit 1; fi
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-      - name: vx-format
-        run: |
-          cargo build --release --bin vx-format
-          ./target/release/vx-format --check tests/frontend/pass/a_tensor_fits_both_names_of_its_place.vx tests/frontend/fail/a_tensor_does_not_fit_another_place.vx tests/frontend/fail/a_linked_library_keeps_the_gpu_of_a_parameter.vx
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Build
         run: |
           cargo build --release --workspace
           scripts/build_solver_library.sh target/release/vxc
-      - name: All tests
-        run: cargo test --release --workspace --no-fail-fast
-
-  sabotage:
-    needs: llvm
-    runs-on: ubuntu-26.04
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ${{ needs.llvm.outputs.key }}-test
-          save-if: 'false'
-      - uses: ./.github/actions/use-own-llvm
-        with:
-          key: ${{ needs.llvm.outputs.key }}
-      - name: Break one thing at a time
+      - name: vx-format and trailing whitespace
         run: |
-          cargo build --release --workspace
-          scripts/build_solver_library.sh target/release/vxc
-          python3 -u .github/throwaway_sabotage.py
+          F="tests/frontend/pass/a_tensor_fits_both_names_of_its_place.vx tests/frontend/fail/a_tensor_does_not_fit_another_place.vx"
+          ./target/release/vx-format --check $F
+          if grep -nE '[[:space:]]+$' $F; then exit 1; fi
+      - name: RUN lines and breaks
+        run: |
+          python3 -u .github/throwaway_breaks.py
           git diff --exit-code src
+      - name: Integration tests
+        if: '!cancelled()'
+        run: |
+          git checkout -- src
+          cargo build --release --workspace
+          cargo test --release --workspace --test integration_test --no-fail-fast
