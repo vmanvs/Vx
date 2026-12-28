@@ -447,7 +447,7 @@ impl Expr {
             Expr::SizeOf(e) => e.target_ty.resolve_names(scope),
             // In a generic function, `returns : T` is parsed as a struct with the name `T`.
             // `substitute_mlir_returns` replaces it only while it has no ID, so `returns` stays
-            // as it is. No pass evaluates `ensures`.
+            // as it is. `ensures` is not resolved here.
             Expr::InlineMlir(e) => {
                 for (_, input, _) in &mut e.inputs {
                     input.resolve_names(scope);

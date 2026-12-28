@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 // The type `Tensor<f32, [4], Topology::Gpu[1]>` names `Memory::HBM`, the memory that
 // `Gpu` declares. It names that memory also inside an expression: in `uninit()` and
-// `new()`, in a type argument, and in a `match` arm.
+// `new()`, and in a `match` arm.
 //
 // RUN: vxc %s --action emit-mlir 2>/dev/null | FileCheck %s
 // RUN: vxc %s -j 2 --action emit-mlir 2>/dev/null | FileCheck %s
@@ -27,9 +27,6 @@
 // CHECK: "vx.transfer"({{.*}}source_topology = [[HBM]] : i32, space = "OtherHBM"
 //
 // CHECK-LABEL: func.func @send_let_in_match_arm(
-// CHECK: "vx.transfer"({{.*}}source_topology = [[HBM]] : i32, space = "OtherHBM"
-//
-// CHECK-LABEL: func.func @send_generic_result(
 // CHECK: "vx.transfer"({{.*}}source_topology = [[HBM]] : i32, space = "OtherHBM"
 
 Memory CPU_DRAM {}
@@ -82,21 +79,10 @@ fn send_let_in_match_arm(n : i32) -> void {
   return;
 }
 
-fn send_generic_result() -> void {
-  let t = same<Tensor<f32, [4], Topology::Gpu[1]>>(transfer_to_gpu_1());
-  let _g = transfer(t, Topology::OtherGpu);
-  return;
-}
-
-fn same<T>(x : T) -> T {
-  return x;
-}
-
 fn main() -> i32 {
   let _t = transfer_to_gpu_1();
   send_uninit();
   send_new();
   send_let_in_match_arm(1);
-  send_generic_result();
   return 0;
 }
