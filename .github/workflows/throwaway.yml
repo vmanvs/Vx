@@ -1,4 +1,4 @@
-name: Throwaway check of the default memory of a topology
+name: Throwaway check of the types in expressions
 
 on:
   push:
@@ -20,9 +20,14 @@ jobs:
         with:
           restore: 'false'
 
-  verify:
+  case:
+    name: ${{ matrix.case }}
     needs: llvm
     runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [clean, baseline, function_call, match, mlir_returns, method_call, struct_init, transfer_device, pattern, custom_topology, closure, as_cast, checker_fields]
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
@@ -35,22 +40,13 @@ jobs:
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ needs.llvm.outputs.key }}
+      - name: Change the resolver
+        run: python3 .github/throwaway_breaks.py ${{ matrix.case }}
       - name: Build
         run: |
           cargo build --release --workspace
           scripts/build_solver_library.sh target/release/vxc
-      - name: vx-format and trailing whitespace
-        run: |
-          F="tests/frontend/pass/a_tensor_fits_both_names_of_its_place.vx tests/frontend/fail/a_tensor_does_not_fit_another_place.vx"
-          ./target/release/vx-format --check $F
-          if grep -nE '[[:space:]]+$' $F; then exit 1; fi
-      - name: RUN lines and breaks
-        run: |
-          python3 -u .github/throwaway_breaks.py
-          git diff --exit-code src
-      - name: Integration tests
-        if: '!cancelled()'
-        run: |
-          git checkout -- src
-          cargo build --release --workspace
-          cargo test --release --workspace --test integration_test --no-fail-fast
+      - name: RUN lines
+        run: python3 -u .github/throwaway_runs.py
+      - name: Unit tests
+        run: cargo test --release --lib syntax::resolve 2>&1 | grep -vE "^ +(Compiling|Fresh)" | tail -40
