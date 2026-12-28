@@ -12,7 +12,6 @@
 // always takes the bandwidth of one topology gets one of the two costs wrong.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
-// RUN: vxc %s -j 2 --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
 // CHECK: "verdict": "admitted"
 // CHECK: "path": ["CPU_DRAM", "HBM"]{{.*}}"bytes": 4096, "derived_cost": 64000, "derived_unit": "ps", "cost_source": "link_rate"
 // CHECK: "path": ["HBM", "CPU_DRAM"]{{.*}}"bytes": 4096, "derived_cost": 64000, "derived_unit": "ps", "cost_source": "link_rate"

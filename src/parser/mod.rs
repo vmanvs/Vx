@@ -773,7 +773,7 @@ mod tests {
             parser
                 .parse_topology_decl()
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| format!("{e:?}"))
         };
         for rate in ["0 GB/s", "0.0 GB/s", "0 B/cyc"] {
             let error = parse(rate).unwrap_err();
