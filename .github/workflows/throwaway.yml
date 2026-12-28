@@ -1,0 +1,55 @@
+name: Throwaway check of transfer link rates
+
+on:
+  push:
+    branches: ['probe/consteval-timing']
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+
+jobs:
+  llvm:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  case:
+    name: ${{ matrix.case }}
+    needs: llvm
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [clean, baseline, parser_zero, hop_cost_zero, mixed_cycles, mixed_cycles_and_early_return, faster_rate, rate_units, rate_zero_skip, declared_min, derived_min, topology_sort]
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+      - name: Undo a part of the fix
+        run: python3 .github/throwaway_breaks.py ${{ matrix.case }}
+      - name: Build
+        run: |
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+      - name: Fixtures and repeated runs
+        run: python3 -u .github/throwaway_runs.py
+      - name: Unit tests
+        run: |
+          set +o pipefail
+          cargo test --release --lib -- arch:: hir::memory hir::env parser:: 2>&1 | tee /tmp/unit.log | grep -E "FAILED|panicked|^error|left:|right:|test result" | tail -40
+          grep -q "test result" /tmp/unit.log

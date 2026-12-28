@@ -579,8 +579,11 @@ impl<'a> GlobalAstEnv<'a> {
         // "the per-compilation, lock-free carrier the parallel pipeline shares by `&`".
         env.transfer_cost_graph = {
             let mut g = crate::arch::TransferCostGraph::default();
-            let decls: Vec<crate::arch::TopologyDecl> =
+            let mut decls: Vec<crate::arch::TopologyDecl> =
                 env.topologies.values().map(|&d| d.clone()).collect();
+            // A `HashMap` gives a different order in each run, and the order of the edges decides
+            // which of two equally cheap routes a transfer takes.
+            decls.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
             // Edges only. `resolve_derived_route_costs` below rewrites edge costs and then runs
             // the shortest-path sweep itself, so a sweep here would be computed and immediately
             // overwritten -- O(spaces^2) searches thrown away, on the serial spine.
@@ -1422,6 +1425,7 @@ impl<'a> TypeChecker<'a> {
         self.string_literal_lets.pop();
         self.assert_scope_tables_in_step();
         let mut declared_here = std::collections::HashSet::new();
+        let mut declared_locals = std::collections::HashSet::new();
         if let Some(vars) = popped {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable. The value of an
@@ -1446,6 +1450,9 @@ impl<'a> TypeChecker<'a> {
                 let ending: Vec<_> = locals().map(|(var, _)| var).collect();
                 self.forget_value_facts_about_vars(&ending);
             }
+            declared_locals = (vars.values())
+                .flat_map(|v| v.locals().map(|(local, _)| local))
+                .collect();
             declared_here = Rc::try_unwrap(vars).map_or_else(
                 |vars| vars.keys().cloned().collect(),
                 |vars| vars.into_keys().collect(),
@@ -1455,15 +1462,19 @@ impl<'a> TypeChecker<'a> {
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
         // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it,
-        // even when an outer variable has the same name.
+        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it.
+        // A borrow that an outer variable of the same name holds stays.
         let pending = self.borrow.pending_lets.clone();
         let scopes = &self.scopes;
-        self.borrow.retain_scope(depth, |name| {
-            if declared_here.contains(name) {
+        self.borrow.retain_scope(depth, |holder| {
+            let of_this_scope = match holder.local {
+                Some(local) => declared_locals.contains(&local),
+                None => declared_here.contains(holder.name.as_str()),
+            };
+            if of_this_scope {
                 return None;
             }
-            Self::holder_depth(scopes, &pending, name)
+            Self::holder_depth(scopes, &pending, holder)
         });
     }
 
@@ -1546,37 +1557,35 @@ impl<'a> TypeChecker<'a> {
         out
     }
 
-    /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
-    /// declares `name`, or the depth of a `let` that declares it once its value is checked.
+    /// The depth to which a borrow that `holder` holds lasts: one past the innermost scope that
+    /// declares its variable, also when a later variable of its name hides it, or the depth of
+    /// a `let` of its name once the value of that `let` is checked.
     pub(crate) fn holder_depth(
         scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
         pending_lets: &[(String, usize)],
-        name: &str,
+        holder: &Holder,
     ) -> Option<usize> {
-        let declared = scopes
-            .iter()
-            .rposition(|s| s.contains_key(name))
-            .map(|i| i + 1);
-        let pending = pending_lets
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, d)| *d);
-        declared.max(pending)
-    }
-
-    /// [`Self::holder_depth`] for the variable of `holder`, also when a later variable of its
-    /// name hides it.
-    pub(crate) fn holder_depth_of(&self, holder: &Holder) -> Option<usize> {
-        let pending = (self.borrow.pending_lets.iter().rev())
+        let pending = (pending_lets.iter().rev())
             .find(|(n, _)| *n == holder.name)
             .map(|(_, d)| *d);
-        self.declared_holder_depth(holder).max(pending)
+        Self::declared_depth(scopes, holder).max(pending)
+    }
+
+    /// [`Self::holder_depth`] in the scopes of now.
+    pub(crate) fn holder_depth_of(&self, holder: &Holder) -> Option<usize> {
+        Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder)
     }
 
     /// One past the innermost scope that declares the variable of `holder`, also when a later
     /// variable of its name hides it.
     pub(crate) fn declared_holder_depth(&self, holder: &Holder) -> Option<usize> {
+        Self::declared_depth(&self.scopes, holder)
+    }
+
+    fn declared_depth(
+        scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+        holder: &Holder,
+    ) -> Option<usize> {
         let declares = |s: &HashMap<crate::symbol::Symbol, ScopeVar>| {
             let var = s.get(holder.name.as_str());
             match holder.local {
@@ -1584,7 +1593,7 @@ impl<'a> TypeChecker<'a> {
                 None => var.is_some(),
             }
         };
-        self.scopes.iter().rposition(|s| declares(s)).map(|i| i + 1)
+        scopes.iter().rposition(|s| declares(s)).map(|i| i + 1)
     }
 
     pub(crate) fn borrow_holder_depth(&self, holder: &Holder) -> usize {
@@ -1650,9 +1659,7 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.record_again(&base, record);
                 continue;
             }
-            let Some(held_at) = record
-                .holder_name()
-                .and_then(|n| Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n))
+            let Some(held_at) = (record.borrower.as_ref()).and_then(|h| self.holder_depth_of(h))
             else {
                 continue;
             };
@@ -1675,9 +1682,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         let held = |h: &Holder| {
             holder != Some(h)
-                && (self.borrow.is_running_task(&h.name)
-                    || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, &h.name)
-                        .is_some())
+                && (self.borrow.is_running_task(&h.name) || self.holder_depth_of(h).is_some())
         };
         let unheld: Vec<_> = self
             .borrow
@@ -3561,6 +3566,12 @@ impl<'a> TypeChecker<'a> {
             self.note_token_let(name, Some(local), func.span);
             self.record_param(local, ty.clone());
             self.set_mutable(local, func.mut_params.contains(name));
+            self.note_the_number_behind_a_parameter(
+                name,
+                local,
+                func.mut_params.contains(name),
+                ty,
+            );
         }
         self.declare_extent_names(func);
         // A variable that the checker adds to the body gets its ID from this list.
@@ -4113,6 +4124,30 @@ mod build_cost_tests {
             "the one real sweep must cover every declared space, saw {} for {MACHINES} machines",
             over_declared[0]
         );
+    }
+
+    /// Two topologies each declare a route from SRC to DST, and the routes cost the same. Every
+    /// compile must pick the same one: the route of the topology whose name comes first.
+    #[test]
+    fn equal_routes_of_two_topologies_give_the_same_choice_in_every_compile() {
+        let route = |topology: &str, relay: &str| {
+            format!(
+                "Topology {topology} {{ memory: Memory::{relay}, \
+                 transfer Memory::SRC -> Memory::{relay} : 10 GB/s, \
+                 transfer Memory::{relay} -> Memory::DST : 10 GB/s }}\n"
+            )
+        };
+        let space = crate::syntax::MemorySpace::from_name;
+        // The first name is written second, so the order in the file cannot give the answer.
+        let programs = vec![parse(&(route("Beta", "MB") + &route("Alpha", "MA")))];
+        for _ in 0..32 {
+            let env = GlobalAstEnv::build(&programs);
+            let (_, path) = env
+                .transfer_cost_graph
+                .transfer_path(&space("SRC"), &space("DST"))
+                .unwrap();
+            assert_eq!(path, [space("SRC"), space("MA"), space("DST")]);
+        }
     }
 
     /// The interning strategy is a per-compilation fact carried on the frozen session, not a
