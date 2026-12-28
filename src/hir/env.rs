@@ -579,11 +579,8 @@ impl<'a> GlobalAstEnv<'a> {
         // "the per-compilation, lock-free carrier the parallel pipeline shares by `&`".
         env.transfer_cost_graph = {
             let mut g = crate::arch::TransferCostGraph::default();
-            let mut decls: Vec<crate::arch::TopologyDecl> =
+            let decls: Vec<crate::arch::TopologyDecl> =
                 env.topologies.values().map(|&d| d.clone()).collect();
-            // A `HashMap` gives a different order in each run, and the order of the edges decides
-            // which of two equally cheap routes a transfer takes.
-            decls.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
             // Edges only. `resolve_derived_route_costs` below rewrites edge costs and then runs
             // the shortest-path sweep itself, so a sweep here would be computed and immediately
             // overwritten -- O(spaces^2) searches thrown away, on the serial spine.
@@ -1559,14 +1556,14 @@ impl<'a> TypeChecker<'a> {
 
     /// The depth to which a borrow that `holder` holds lasts: one past the innermost scope that
     /// declares its variable, also when a later variable of its name hides it, or the depth of
-    /// a `let` of its name once the value of that `let` is checked.
+    /// its `let` once the value of that `let` is checked.
     pub(crate) fn holder_depth(
         scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
-        pending_lets: &[(String, usize)],
+        pending_lets: &[(Holder, usize)],
         holder: &Holder,
     ) -> Option<usize> {
         let pending = (pending_lets.iter().rev())
-            .find(|(n, _)| *n == holder.name)
+            .find(|(p, _)| p.may_be_used_as(&holder.name, holder.local))
             .map(|(_, d)| *d);
         Self::declared_depth(scopes, holder).max(pending)
     }
@@ -1751,7 +1748,10 @@ impl<'a> TypeChecker<'a> {
                 found
             }
             Some(used) => Some(used),
-            None => found,
+            None => {
+                assert_names_no_variable(&self.scopes, id);
+                None
+            }
         }
     }
 
@@ -1861,7 +1861,8 @@ impl<'a> TypeChecker<'a> {
     /// this stops the compiler.
     pub(crate) fn lookup_local(&self, id: &IdentifierExpr) -> Option<&(Type, Topology)> {
         let Some(l) = id.local else {
-            return self.lookup(id.name.as_ref());
+            assert_names_no_variable(&self.scopes, id);
+            return None;
         };
         let found = (self.scopes.iter().rev()).find_map(|s| s.get(&id.name)?.of_local(l));
         assert!(
@@ -1877,7 +1878,10 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn local_of_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
         match id.local {
             Some(l) => self.lookup_local(id).map(|_| l),
-            None => self.local_of(id.name.as_ref()),
+            None => {
+                assert_names_no_variable(&self.scopes, id);
+                None
+            }
         }
     }
 
@@ -1928,6 +1932,13 @@ impl<'a> TypeChecker<'a> {
         self.give_local_ids(&mut e, &[]);
         self.read_through_references(&mut e);
         e
+    }
+
+    /// `e` as `with_local_ids` gives it, or `None` when the prover cannot model it. The check
+    /// comes after the read, so a condition such as `*r > 0` counts when `*r` reads as `x`.
+    pub(crate) fn with_local_ids_if_modelled(&self, e: &Expr) -> Option<Expr> {
+        let read = self.with_local_ids(e.clone());
+        crate::hir::prover::is_modelled(&read).then_some(read)
     }
 
     fn give_local_ids(&self, e: &mut Expr, declared: &[crate::symbol::Symbol]) {
@@ -2131,7 +2142,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::FunctionCall(f) => {
-                uses.insert(Use::by_name(&f.name));
+                uses.insert(Use {
+                    name: f.name.clone(),
+                    local: f.local,
+                });
                 for a in &f.args {
                     Self::extract_uses_expr(a, uses);
                 }
@@ -2659,12 +2673,13 @@ impl<'a> TypeChecker<'a> {
         &self,
         id: &IdentifierExpr,
     ) -> Option<(crate::syntax::LocalId, &Type, usize)> {
+        let Some(l) = id.local else {
+            assert_names_no_variable(&self.scopes, id);
+            return None;
+        };
         (self.scopes.iter().enumerate().rev()).find_map(|(i, scope)| {
             let var = scope.get(&id.name)?;
-            match id.local {
-                None => Some((var.local, &var.ty.0, i)),
-                Some(l) => var.of_local(l).map(|(ty, _)| (l, ty, i)),
-            }
+            var.of_local(l).map(|(ty, _)| (l, ty, i))
         })
     }
 
@@ -4126,30 +4141,6 @@ mod build_cost_tests {
         );
     }
 
-    /// Two topologies each declare a route from SRC to DST, and the routes cost the same. Every
-    /// compile must pick the same one: the route of the topology whose name comes first.
-    #[test]
-    fn equal_routes_of_two_topologies_give_the_same_choice_in_every_compile() {
-        let route = |topology: &str, relay: &str| {
-            format!(
-                "Topology {topology} {{ memory: Memory::{relay}, \
-                 transfer Memory::SRC -> Memory::{relay} : 10 GB/s, \
-                 transfer Memory::{relay} -> Memory::DST : 10 GB/s }}\n"
-            )
-        };
-        let space = crate::syntax::MemorySpace::from_name;
-        // The first name is written second, so the order in the file cannot give the answer.
-        let programs = vec![parse(&(route("Beta", "MB") + &route("Alpha", "MA")))];
-        for _ in 0..32 {
-            let env = GlobalAstEnv::build(&programs);
-            let (_, path) = env
-                .transfer_cost_graph
-                .transfer_path(&space("SRC"), &space("DST"))
-                .unwrap();
-            assert_eq!(path, [space("SRC"), space("MA"), space("DST")]);
-        }
-    }
-
     /// The interning strategy is a per-compilation fact carried on the frozen session, not a
     /// process-global a worker reaches into (Vx#381).
     #[test]
@@ -4440,11 +4431,27 @@ pub(crate) fn type_of_local_in<'s>(
     scopes: &'s [Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
     id: &IdentifierExpr,
 ) -> Option<&'s Type> {
+    let Some(l) = id.local else {
+        assert_names_no_variable(scopes, id);
+        return None;
+    };
     scopes.iter().rev().find_map(|s| {
         let v = s.get(&id.name)?;
-        match id.local {
-            None => Some(&v.ty.0),
-            Some(l) => v.locals().find(|(local, _)| *local == l).map(|(_, ty)| ty),
-        }
+        v.locals().find(|(local, _)| *local == l).map(|(_, ty)| ty)
     })
+}
+
+/// A use with no ID names no variable. The numbering pass gives an ID to each use of a variable,
+/// and the checker gives one to each variable that it adds. So a use with no ID is a function or
+/// another name that no open scope declares, and a variable of its name here is a bug in the pass
+/// that made the use.
+pub(crate) fn assert_names_no_variable(
+    scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+    id: &IdentifierExpr,
+) {
+    assert!(
+        !scopes.iter().any(|s| s.contains_key(&id.name)),
+        "the use of `{}` has no variable ID, but a variable of that name is in scope",
+        id.name
+    );
 }

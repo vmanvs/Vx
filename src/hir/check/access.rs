@@ -2381,8 +2381,7 @@ impl<'a> TypeChecker<'a> {
         }
         // Inside the value of `let holder = ..`, as for a branch's value, the `let` checks the
         // reborrow when the value is done.
-        let in_a_let =
-            holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| *p == h.name));
+        let in_a_let = holder.is_some_and(|h| self.borrow.is_pending_let(h));
         if !in_a_let {
             self.refuse_a_mut_copy_while_shared(from, holder_ty);
         }
@@ -2449,7 +2448,7 @@ impl<'a> TypeChecker<'a> {
         value: &Expr,
         part_ty: &Type,
     ) {
-        if holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| *p == h.name)) {
+        if holder.is_some_and(|h| self.borrow.is_pending_let(h)) {
             for from in Self::value_variables(value) {
                 self.refuse_a_mut_copy_while_shared(&from, Some(part_ty));
             }
@@ -3732,9 +3731,13 @@ impl<'a> TypeChecker<'a> {
             .map(|e| {
                 let mut uses = HashSet::new();
                 Self::extract_uses_expr(e, &mut uses);
+                // A use with no ID is a function, which holds no borrow.
                 uses.retain(|u| {
+                    let Some(local) = u.local else {
+                        return false;
+                    };
                     let id = IdentifierExpr {
-                        local: u.local,
+                        local: Some(local),
                         name: u.name.clone(),
                         span: crate::syntax::Span::default(),
                     };

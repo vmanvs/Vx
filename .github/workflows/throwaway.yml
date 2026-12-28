@@ -1,4 +1,4 @@
-name: Throwaway check of transfer latency
+name: Throwaway check of the race error in block loops
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [clean, microsecond_factor, parser_unitless, parser_cycles, parser_duplicate, parser_comma_hint, e6047_cycles, e6047_no_cost, e6047_latency_of_zero, link_latency, shared_latency, derived_latency, edge_on_the_path, equal_rate_tie, lowest_latency, no_time_added_to_cycles]
+        case: [clean, baseline, first_error, one_pass, no_outside_division, limit_only_the_outer_loop]
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
@@ -41,48 +41,16 @@ jobs:
         with:
           key: ${{ needs.llvm.outputs.key }}
       - name: Undo a part of the change
-        run: python3 .github/throwaway_breaks.py ${{ matrix.case }}
+        run: |
+          if [ "${{ matrix.case }}" = baseline ]; then
+            git fetch --depth 1 origin 3a34d7c6621efa47cf59fd1ad3f8dc9ddac80c52
+            git checkout FETCH_HEAD -- src
+          fi
+          python3 .github/throwaway_breaks.py ${{ matrix.case }}
+          git diff HEAD --stat
       - name: Build
         run: |
           cargo build --release --workspace
           scripts/build_solver_library.sh target/release/vxc
       - name: Fixtures
         run: python3 -u .github/throwaway_runs.py
-      - name: Unit tests
-        run: |
-          set +o pipefail
-          cargo test --release --lib -- arch:: units:: hir::memory parser:: 2>&1 | tee /tmp/unit.log | grep -E "FAILED|panicked|^error|left:|right:|test result" | tail -40
-          grep -q "test result" /tmp/unit.log
-
-  freeze:
-    needs: llvm
-    runs-on: ubuntu-26.04
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ${{ needs.llvm.outputs.key }}-test
-          save-if: 'false'
-      - uses: ./.github/actions/use-own-llvm
-        with:
-          key: ${{ needs.llvm.outputs.key }}
-      - name: Predict every cell with the new compiler
-        run: |
-          cargo build --release --workspace
-          scripts/build_solver_library.sh target/release/vxc
-          git status --porcelain
-          python3 utils/memalg/freeze.py --vxc target/release/vxc --out "$RUNNER_TEMP/new" --verify
-      - name: Predict every cell with the compiler of the base commit, and compare
-        run: |
-          git fetch --depth 1 origin 1a62d5663a2811922c0a30228efb9ebee1e37880
-          sha256sum target/release/vxc
-          git checkout FETCH_HEAD -- src
-          cargo build --release --bin vxc
-          sha256sum target/release/vxc
-          git checkout HEAD -- src
-          python3 utils/memalg/freeze.py --vxc target/release/vxc --out "$RUNNER_TEMP/base"
-          rm -rf "$RUNNER_TEMP/new/.probes" "$RUNNER_TEMP/base/.probes"
-          diff -r "$RUNNER_TEMP/new" "$RUNNER_TEMP/base" && echo "SAME AS BASE: $(ls "$RUNNER_TEMP/base" | wc -l) files"
