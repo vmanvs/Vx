@@ -1,0 +1,26 @@
+name: Throwaway loop fusion probes
+
+on:
+  push:
+    branches: ['probe/consteval-timing']
+
+env:
+  VX_VERSION_WITH_COMMIT: 1
+  RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+
+jobs:
+  probes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
+      - name: Build
+        run: |
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+      - name: Probes
+        run: bash .github/fusion_probes/run.sh

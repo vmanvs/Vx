@@ -1,0 +1,56 @@
+fn half(a : &mut Tensor<i32, [16]>, c : &mut Tensor<i32, [16]>) -> void {
+  for i in 0..16 {
+    a[i] = a[i] * 3 + 1;
+  }
+  for i in 0..8 {
+    c[i] = a[i] * 5 + 2;
+  }
+  let x0 = c[0] * 3 + a[0] / 2;
+  let x1 = c[1] * 4 + a[1] / 3;
+  let x2 = c[2] * 5 + a[2] / 4;
+  let x3 = c[3] * 6 + a[3] / 5;
+  let x4 = c[4] * 7 + a[4] / 6;
+  let x5 = c[5] * 8 + a[5] / 7;
+  let x6 = c[6] * 9 + a[6] / 8;
+  let x7 = c[7] * 10 + a[7] / 9;
+  let x8 = c[8] * 11 + a[8] / 10;
+  let x9 = c[9] * 12 + a[9] / 11;
+  let x10 = c[10] * 13 + a[10] / 12;
+  let x11 = c[11] * 14 + a[11] / 13;
+  if x0 == 1000 { println!("never {}", x0); }
+  if x1 == 1001 { println!("never {}", x1); }
+  if x2 == 1002 { println!("never {}", x2); }
+  if x3 == 1003 { println!("never {}", x3); }
+  if x4 == 1004 { println!("never {}", x4); }
+  if x5 == 1005 { println!("never {}", x5); }
+  if x6 == 1006 { println!("never {}", x6); }
+  if x7 == 1007 { println!("never {}", x7); }
+  if x8 == 1008 { println!("never {}", x8); }
+  if x9 == 1009 { println!("never {}", x9); }
+  if x10 == 1010 { println!("never {}", x10); }
+  if x11 == 1011 { println!("never {}", x11); }
+  return;
+}
+
+fn shifted(q : &mut Tensor<i32, [16]>, o : &mut Tensor<i32, [16]>) -> void {
+  for i in 0..16 {
+    o[i] = 7;
+    q[i] = q[i] + 1;
+  }
+  for i in 0..8 {
+    q[i] = o[i] + q[i];
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut a = Tensor<i32, [16]>::fill(1);
+  let mut c = Tensor<i32, [16]>::fill(0);
+  half(&mut a, &mut c);
+  println!("half: a {} c {}", a[0], c[0]);
+  let mut q = Tensor<i32, [16]>::fill(1);
+  let mut o = Tensor<i32, [16]>::fill(0);
+  shifted(&mut q, &mut o);
+  println!("shifted: q {} {}", q[0], q[9]);
+  return 0;
+}
