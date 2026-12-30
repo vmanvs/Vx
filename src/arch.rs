@@ -29,8 +29,14 @@ pub struct TransferCostGraph {
     /// nearest common ancestor and the roofline walk returns nothing — which is why that seam, the
     /// most important one in the model, predicted `null` on every fleet file. Its bandwidth belongs
     /// to the link (PCIe, C2C), not to either memory, so it is declared on the edge and looked up
-    /// here.
-    edge_rates: HashMap<(MemorySpace, MemorySpace), syntax::Bandwidth>,
+    /// here. The second value is the `latency:` of the link in picoseconds, 0 when it has none.
+    edge_rates: HashMap<(MemorySpace, MemorySpace), (syntax::Bandwidth, u64)>,
+
+    /// The `latency:` of each `: shared` edge in picoseconds, 0 when it has none.
+    shared_latency: HashMap<(MemorySpace, MemorySpace), u64>,
+
+    /// The `latency:` of each `Derived` edge in picoseconds, 0 when it has none.
+    derived_latency: HashMap<(MemorySpace, MemorySpace), u64>,
 
     /// Per-byte time, in attoseconds, for every edge whose cost the model can actually predict.
     ///
@@ -111,6 +117,9 @@ pub struct TransferEdge {
     pub cost: EdgeCost,
     pub sync: bool,
     pub copy_engine: bool,
+    /// `latency: 10 us`: a fixed time that each transfer over this edge adds to its cost, in
+    /// picoseconds. `None` when the edge declares none.
+    pub latency_ps: Option<u64>,
 }
 
 /// Where a declared edge's cost comes from. **Exactly one source per edge** — an edge that both
@@ -1309,6 +1318,8 @@ impl Default for TransferCostGraph {
             transfer_edges: HashMap::new(),
             cost_matrix: HashMap::new(),
             edge_rates: HashMap::new(),
+            shared_latency: HashMap::new(),
+            derived_latency: HashMap::new(),
             route_cost: HashMap::new(),
             derived_edges: Vec::new(),
             edge_declared: HashMap::new(),
@@ -1390,6 +1401,27 @@ struct RouteKey {
     weight: u32,
 }
 
+/// Whether `candidate` is the rate to keep when two topologies declare the same link. A rate in
+/// B/s wins over a rate in B/cyc, because the router can only price B/s.
+fn is_faster_rate(candidate: syntax::Bandwidth, current: syntax::Bandwidth) -> bool {
+    use crate::syntax::RatePer;
+    match (candidate.per, current.per) {
+        (RatePer::Second, RatePer::Cycle) => true,
+        (RatePer::Cycle, RatePer::Second) => false,
+        _ => candidate.bytes > current.bytes,
+    }
+}
+
+/// Record the latency of an edge. Of two topologies that declare the same edge, the lower one wins.
+fn keep_lowest(
+    latencies: &mut HashMap<(MemorySpace, MemorySpace), u64>,
+    edge: &(MemorySpace, MemorySpace),
+    latency: u64,
+) {
+    let best = latencies.entry(edge.clone()).or_insert(latency);
+    *best = (*best).min(latency);
+}
+
 impl TransferCostGraph {
     pub fn add_transfer_edge(&mut self, src: MemorySpace, dst: MemorySpace, cost: u32) {
         self.transfer_edges
@@ -1403,11 +1435,26 @@ impl TransferCostGraph {
     pub fn apply_descriptor_edges(&mut self, desc: &TopologyDescriptor) {
         for e in &desc.transfers {
             self.add_transfer_edge(e.from.clone(), e.to.clone(), e.cost.routing_weight());
-            if let EdgeCost::Rate(bw) = e.cost {
-                self.edge_rates.insert((e.from.clone(), e.to.clone()), bw);
+            // Two topologies can declare the same edge. The reported figure is then the cheapest
+            // one, which is also the one that the router uses.
+            let key = (e.from.clone(), e.to.clone());
+            let latency = e.latency_ps.unwrap_or(0);
+            match e.cost {
+                EdgeCost::Rate(bw) if bw.bytes > 0 => {
+                    let better = self.edge_rates.get(&key).is_none_or(|&(cur, cur_latency)| {
+                        is_faster_rate(bw, cur) || (bw == cur && latency < cur_latency)
+                    });
+                    if better {
+                        self.edge_rates.insert(key.clone(), (bw, latency));
+                    }
+                }
+                EdgeCost::Shared => keep_lowest(&mut self.shared_latency, &key, latency),
+                EdgeCost::Derived => keep_lowest(&mut self.derived_latency, &key, latency),
+                EdgeCost::Rate(_) | EdgeCost::Fixed(_) => {}
             }
             if let Some(c) = e.cost.declared() {
-                self.edge_declared.insert((e.from.clone(), e.to.clone()), c);
+                let best = self.edge_declared.get(&key).map_or(c, |&cur| cur.min(c));
+                self.edge_declared.insert(key.clone(), best);
             }
             // The routing key. A declared link rate prices itself; a `Derived` edge is deferred to
             // `resolve_derived_route_costs`, which needs the memory declarations; a `Fixed` weight
@@ -1417,11 +1464,10 @@ impl TransferCostGraph {
             // several descriptors can contribute the same edge, and taking the last would make the
             // result depend on descriptor order.
             if let Some(attos) = e.cost.per_byte_attos() {
-                let key = (e.from.clone(), e.to.clone());
                 let best = self.route_cost.get(&key).map_or(attos, |&c| c.min(attos));
                 self.route_cost.insert(key, best);
             } else if matches!(e.cost, EdgeCost::Derived) {
-                self.derived_edges.push((e.from.clone(), e.to.clone()));
+                self.derived_edges.push(key);
             }
         }
     }
@@ -1454,7 +1500,9 @@ impl TransferCostGraph {
                     // `hop_cost` yields picoseconds; 1 ps = 10^6 as.
                     let attos = (d.value as u128 * 1_000_000) / PROBE_BYTES as u128;
                     if let Ok(a) = u64::try_from(attos) {
-                        self.route_cost.insert((from.clone(), to.clone()), a);
+                        let key = (from.clone(), to.clone());
+                        let best = self.route_cost.get(&key).map_or(a, |&c| c.min(a));
+                        self.route_cost.insert(key, best);
                     }
                 }
             }
@@ -2060,9 +2108,31 @@ impl TransferCostGraph {
         source: &MemorySpace,
         target: &MemorySpace,
     ) -> Option<syntax::Bandwidth> {
+        self.link_rate_with_latency(source, target)
+            .map(|(rate, _)| rate)
+    }
+
+    /// The bandwidth of the `source -> target` link, and its latency in picoseconds.
+    pub fn link_rate_with_latency(
+        &self,
+        source: &MemorySpace,
+        target: &MemorySpace,
+    ) -> Option<(syntax::Bandwidth, u64)> {
         self.edge_rates
             .get(&(source.clone(), target.clone()))
             .copied()
+    }
+
+    /// The latency of the `: shared` edge `source -> target` in picoseconds.
+    pub fn shared_edge_latency_ps(&self, source: &MemorySpace, target: &MemorySpace) -> u64 {
+        let edge = (source.clone(), target.clone());
+        self.shared_latency.get(&edge).copied().unwrap_or(0)
+    }
+
+    /// The latency in picoseconds of the edge `source -> target` that declares no cost of its own.
+    pub fn derived_edge_latency_ps(&self, source: &MemorySpace, target: &MemorySpace) -> u64 {
+        let edge = (source.clone(), target.clone());
+        self.derived_latency.get(&edge).copied().unwrap_or(0)
     }
 
     /// Every space that appears as an endpoint of any declared edge, in a deterministic order.
@@ -2896,6 +2966,7 @@ mod tests {
             }),
             sync: true,
             copy_engine: false,
+            latency_ps: None,
         }
     }
 
@@ -2947,6 +3018,7 @@ mod tests {
                     cost: EdgeCost::Fixed(1),
                     sync: true,
                     copy_engine: false,
+                    latency_ps: None,
                 },
                 rate_edge(cs("A"), cs("B"), 1),
                 rate_edge(cs("B"), cs("C"), 1),
@@ -3194,6 +3266,7 @@ mod tests {
                 cost: EdgeCost::Fixed(1),
                 sync: true,
                 copy_engine: false,
+                latency_ps: None,
             },
             rate_edge(cs("NO_RATE"), cs("GPU"), 1000),
             rate_edge(cs("GPU"), cs("A"), 10),
@@ -3204,6 +3277,112 @@ mod tests {
             g.transfer_path_via_other_space(&cs("GPU")),
             Some((3, vec![cs("GPU"), cs("A"), cs("B"), cs("GPU")]))
         );
+    }
+
+    /// A graph from two topologies that each declare the edge A -> B, in the given order.
+    fn graph_with_edge_twice(first: EdgeCost, second: EdgeCost) -> TransferCostGraph {
+        graph_with_latencies((first, None), (second, None))
+    }
+
+    /// The same, and each edge also has a latency in picoseconds.
+    fn graph_with_latencies(
+        first: (EdgeCost, Option<u64>),
+        second: (EdgeCost, Option<u64>),
+    ) -> TransferCostGraph {
+        let edge = |(cost, latency_ps)| TransferEdge {
+            from: cs("A"),
+            to: cs("B"),
+            cost,
+            sync: true,
+            copy_engine: false,
+            latency_ps,
+        };
+        let mut g = graph_with(vec![edge(first)]);
+        let mut other = g.descriptor(&syntax::TopologyKind::CPU).unwrap().clone();
+        other.transfers = vec![edge(second)];
+        g.apply_descriptor_edges(&other);
+        g
+    }
+
+    /// Each pair of edges is tried in both orders.
+    #[test]
+    fn two_topologies_with_the_same_edge_keep_the_lower_latency() {
+        let (a, b) = (cs("A"), cs("B"));
+        let in_both_orders = |x, y| [graph_with_latencies(x, y), graph_with_latencies(y, x)];
+        let rate = |bytes| syntax::Bandwidth {
+            bytes,
+            per: syntax::RatePer::Second,
+        };
+        let (slow, fast) = (EdgeCost::Rate(rate(1)), EdgeCost::Rate(rate(2)));
+
+        for g in in_both_orders((fast, Some(10)), (fast, Some(20))) {
+            assert_eq!(g.link_rate_with_latency(&a, &b), Some((rate(2), 10)));
+        }
+        // The faster link wins, and it brings its own latency.
+        for g in in_both_orders((fast, Some(20)), (slow, Some(10))) {
+            assert_eq!(g.link_rate_with_latency(&a, &b), Some((rate(2), 20)));
+        }
+        for g in in_both_orders((EdgeCost::Shared, Some(10)), (EdgeCost::Shared, Some(20))) {
+            assert_eq!(g.shared_edge_latency_ps(&a, &b), 10);
+            assert_eq!(g.derived_edge_latency_ps(&a, &b), 0);
+        }
+        for g in in_both_orders((EdgeCost::Derived, Some(10)), (EdgeCost::Derived, Some(20))) {
+            assert_eq!(g.derived_edge_latency_ps(&a, &b), 10);
+            assert_eq!(g.shared_edge_latency_ps(&a, &b), 0);
+        }
+        // An edge with no `latency:` has a latency of 0.
+        for g in in_both_orders((EdgeCost::Derived, None), (EdgeCost::Derived, Some(20))) {
+            assert_eq!(g.derived_edge_latency_ps(&a, &b), 0);
+        }
+    }
+
+    #[test]
+    fn two_topologies_with_the_same_edge_keep_the_faster_rate() {
+        use syntax::RatePer::{Cycle, Second};
+        let rate = |bytes, per| syntax::Bandwidth { bytes, per };
+        for (slow, fast) in [
+            (rate(32_000_000_000, Second), rate(64_000_000_000, Second)),
+            (rate(64, Cycle), rate(128, Cycle)),
+            // The router can compare only B/s, so B/s wins, although 1 is less than 128.
+            (rate(128, Cycle), rate(1, Second)),
+            // A rate of 0 is never kept.
+            (rate(0, Second), rate(64, Cycle)),
+        ] {
+            for (first, second) in [(slow, fast), (fast, slow)] {
+                let g = graph_with_edge_twice(EdgeCost::Rate(first), EdgeCost::Rate(second));
+                assert_eq!(g.link_rate(&cs("A"), &cs("B")), Some(fast));
+            }
+        }
+    }
+
+    #[test]
+    fn two_topologies_with_the_same_edge_keep_the_lower_declared_cost() {
+        for (first, second) in [(300, 50), (50, 300)] {
+            let g = graph_with_edge_twice(EdgeCost::Fixed(first), EdgeCost::Fixed(second));
+            assert_eq!(g.declared_edge_cost(&cs("A"), &cs("B")), Some(50));
+        }
+    }
+
+    /// One topology gives the link a rate. The other gives no cost, so its cost comes from the
+    /// bandwidths of the two memories. The router keeps the cheaper cost.
+    #[test]
+    fn a_cost_from_the_memories_does_not_replace_a_faster_link() {
+        let src = "Memory A { bandwidth: 1 GB/s } \
+                   Memory B { within: Memory::A, bandwidth: 1 GB/s }";
+        let module = crate::parse_module(src).unwrap();
+        // The memories take 2 ns for each byte: 1 ns out of A and 1 ns into B. The first link takes
+        // 1 ns, so the router keeps the link. The second takes 1000 ns, so it keeps the memories.
+        for (bytes_per_second, attoseconds) in
+            [(1_000_000_000, 1_000_000_000), (1_000_000, 2_000_000_000)]
+        {
+            let link = EdgeCost::Rate(syntax::Bandwidth {
+                bytes: bytes_per_second,
+                per: syntax::RatePer::Second,
+            });
+            let mut g = graph_with_edge_twice(link, EdgeCost::Derived);
+            g.resolve_derived_route_costs(module.memories.iter());
+            assert_eq!(g.route_cost[&(cs("A"), cs("B"))], attoseconds);
+        }
     }
 
     #[test]
@@ -3477,6 +3656,7 @@ mod tests {
                 cost: crate::arch::EdgeCost::Fixed(7),
                 sync: true,
                 copy_engine: false,
+                latency_ps: None,
             }],
             dtypes: None,
             chip: None,
@@ -3514,6 +3694,7 @@ mod tests {
                 cost: crate::arch::EdgeCost::Fixed(25),
                 sync: true,
                 copy_engine: false,
+                latency_ps: None,
             }],
             dtypes: None,
             chip: None,
