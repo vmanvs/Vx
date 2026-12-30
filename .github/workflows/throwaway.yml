@@ -9,82 +9,8 @@ env:
   RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
 jobs:
-  text:
-    name: Formatting and docs
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-        with:
-          components: rustfmt
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-      - name: mdformat, 4 changed files
-        if: ${{ !cancelled() }}
-        run: |
-          pipx install mdformat
-          mdformat --check docs/adding_a_topology.md docs/lang/grammar.md docs/memory_algebra.md www/book/src/error-index.md
-      - name: mdformat, same paths as CI
-        if: ${{ !cancelled() }}
-        run: mdformat --check docs/ README.md
-      - name: gen_error_index
-        if: ${{ !cancelled() }}
-        run: python3 scripts/tools/gen_error_index.py --check
-      - name: memalg script tests
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s utils/memalg -p 'test_*.py'
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-        with:
-          components: clippy
-      - uses: ./.github/actions/use-own-llvm
-        with:
-          key: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
   unit:
-    name: Unit tests
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-      - uses: ./.github/actions/use-own-llvm
-        with:
-          key: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
-      - name: cargo test lib
-        run: cargo test --workspace --lib --no-fail-fast
-
-  harness:
-    name: Fleet and frontend fixture tests
-    runs-on: ubuntu-26.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-      - uses: ./.github/actions/use-own-llvm
-        with:
-          key: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
-      - name: Build
-        run: |
-          cargo build --release --workspace
-          scripts/build_solver_library.sh target/release/vxc
-      - name: Fleet tests
-        run: cargo test --release --test integration_test -- memory_algebra_fleet
-      - name: Frontend fixture tests
-        if: ${{ !cancelled() }}
-        run: cargo test --release --test integration_test --no-fail-fast -- test_frontend_pass test_frontend_fail
-
-  freeze:
-    name: Build and freeze (${{ matrix.side }})
+    name: Unit tests (${{ matrix.side }})
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     strategy:
@@ -108,81 +34,15 @@ jobs:
           key: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
       - name: Build
         run: |
-          cargo build --release --workspace
-          scripts/build_solver_library.sh target/release/vxc
-      - name: freeze verify
+          cargo build
+          scripts/build_solver_library.sh target/debug/vxc
+      - name: Unit tests
+        run: cargo test --workspace --lib --no-fail-fast
+      - name: The two unexplained tests, three more times
         if: ${{ !cancelled() }}
         run: |
-          git status --porcelain
-          python3 utils/memalg/freeze.py --vxc target/release/vxc --out "$RUNNER_TEMP/cells" --verify
-          rm -rf "$RUNNER_TEMP/cells/.probes"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: cells-${{ matrix.side }}
-          path: ${{ runner.temp }}/cells
-      - name: New fixtures, each RUN line
-        if: ${{ !cancelled() && matrix.side == 'staged' }}
-        run: |
-          export PATH="$PWD/target/release:$PATH"
-          command -v not FileCheck vxc
-          bad=0; n=0
-          for f in tests/frontend/pass/transfer_edge_latency_adds_to_cost.vx \
-                   tests/frontend/fail/transfer_latency_needs_a_bandwidth_in_seconds.vx \
-                   tests/frontend/fail/transfer_latency_needs_a_cost_in_time.vx; do
-            while IFS= read -r cmd; do
-              n=$((n+1))
-              if bash -c "${cmd//%s/$f}" < /dev/null; then echo "PASS $f: $cmd"; else echo "FAIL $f: $cmd"; bad=1; fi
-            done < <(sed -n 's|^// RUN: ||p' "$f")
+          bad=0
+          for i in 1 2 3; do
+            cargo test -p vxc --lib -- --nocapture sizeof_is_the_stored_size memalg_constructs_are_deterministic || bad=1
           done
-          echo "RUN lines: $n"
-          [ "$n" -eq 4 ] && [ "$bad" -eq 0 ]
-      - name: vx-format, 3 new fixtures
-        if: ${{ !cancelled() && matrix.side == 'staged' }}
-        run: |
-          ./target/release/vx-format --check tests/frontend/pass/transfer_edge_latency_adds_to_cost.vx \
-            tests/frontend/fail/transfer_latency_needs_a_bandwidth_in_seconds.vx \
-            tests/frontend/fail/transfer_latency_needs_a_cost_in_time.vx
-      - name: Documentation examples
-        if: ${{ !cancelled() && matrix.side == 'staged' }}
-        run: python3 scripts/tools/check_doc_examples.py
-
-  compare:
-    name: Compare frozen cells with the baseline
-    needs: freeze
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@v4
-      - name: Compare
-        run: |
-          python3 - <<'PY'
-          import json, os, sys
-          def load(d):
-              out = {}
-              for f in sorted(os.listdir(d)):
-                  if f.endswith(".json"):
-                      j = json.load(open(os.path.join(d, f)))
-                      j.pop("vx_commit", None)
-                      out[f] = j
-              return out
-          def walk(a, b, p=""):
-              if type(a) is not type(b): yield p, a, b
-              elif isinstance(a, dict):
-                  for k in sorted(a.keys() | b.keys()):
-                      yield from walk(a.get(k, "<absent>"), b.get(k, "<absent>"), f"{p}/{k}")
-              elif isinstance(a, list) and len(a) == len(b):
-                  for i, (x, y) in enumerate(zip(a, b)): yield from walk(x, y, f"{p}/{i}")
-              elif a != b: yield p, a, b
-          a, b = load("cells-baseline"), load("cells-staged")
-          print("files: baseline", len(a), "staged", len(b), "only in one:", sorted(a.keys() ^ b.keys()))
-          nocost = sum(c["verdict"] != "rejected" and not c["priced_hops"] for c in b["INDEX.json"]["cells"])
-          print("staged cells with no cost:", nocost)
-          diff = [f for f in a if f in b and a[f] != b[f]]
-          print("files that differ apart from vx_commit:", len(diff))
-          for f in diff[:10]:
-              for p, x, y in list(walk(a[f], b[f]))[:6]:
-                  print(f, p, str(x)[:200], "->", str(y)[:200])
-          sys.exit(bool(diff or nocost or a.keys() != b.keys() or len(b) != 241))
-          PY
+          exit $bad
