@@ -11,7 +11,9 @@
 // VERIFY-SEAMS
 // RUN: not vxc %s --verify-seams 2>&1 | FileCheck %s
 
-Memory HBM { capacity: 1 GiB, managed: explicit, scope: device }
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
 // CHECK: Warning[W1027] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: topology 'Gpu': declared relaxed transfer HBM -> HBM does not preserve visibility
 Topology Gpu {
   count: 2, memory: Memory::HBM, visible: [Memory::HBM],

@@ -10,7 +10,9 @@
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s
 
-Memory HBM { capacity: 1 GiB, managed: explicit, scope: device }
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
 Topology Gpu {
   count: 2, memory: Memory::HBM, visible: [Memory::HBM],
   transfer Memory::HBM -> Memory::HBM : 450 GB/s peer

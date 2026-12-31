@@ -37,10 +37,18 @@
 // JSON-NEXT: {{^ *\],$}}
 
 Memory CPU_DRAM {}
-Memory HBM { capacity: 1 GiB, managed: explicit, scope: device }
-Memory SLOW_RAM { capacity: 1 GiB, managed: explicit, scope: device }
-Memory FAST_RAM { capacity: 1 GiB, managed: explicit, scope: device }
-Memory RING_RAM { capacity: 1 GiB, managed: explicit, scope: device }
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory SLOW_RAM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory FAST_RAM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory RING_RAM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
 
 Topology Gpu {
   transfer Memory::HBM -> Memory::HBM : 100 GB/s peer,
