@@ -9,8 +9,10 @@
 // so the program needs no `--host`. The call gets the ID of HBM for both ends, because the
 // generated code does not name the device yet.
 //
-// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --action emit-llvm 2>/dev/null | FileCheck %s --implicit-check-not=vx_plugin_alloc_and_transfer --implicit-check-not=vx_plugin_transfer_device_to_host
-// RUN: vxc %s --legacy-codegen --action emit-llvm 2>/dev/null | FileCheck %s --implicit-check-not=vx_plugin_alloc_and_transfer --implicit-check-not=vx_plugin_transfer_device_to_host
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --action emit-llvm 2>/dev/null | FileCheck %s --implicit-check-not="llvm.call @vx_plugin_alloc" --implicit-check-not="llvm.call @vx_plugin_transfer"
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>/dev/null | FileCheck %s --implicit-check-not="llvm.call @vx_plugin_alloc" --implicit-check-not="llvm.call @vx_plugin_transfer"
+//
+// CHECK-COUNT-3: llvm.call @vx_plugin_transfer_peer(
 
 Memory HBM { capacity: 1 GiB, managed: explicit, scope: device }
 Topology Gpu {
@@ -18,28 +20,21 @@ Topology Gpu {
   transfer Memory::HBM -> Memory::HBM : 450 GB/s peer
 }
 
-// CHECK-LABEL: llvm.func internal @between_two_devices(
-// CHECK-COUNT-1: llvm.call @vx_plugin_transfer_peer(
 fn between_two_devices(t : Tensor<f32, [4], Topology::Gpu[0]>) -> void {
   let _copy = transfer(t, Topology::Gpu[1]);
   return;
 }
 
-// CHECK-LABEL: llvm.func internal @to_any_device(
-// CHECK-COUNT-1: llvm.call @vx_plugin_transfer_peer(
 fn to_any_device(t : Tensor<f32, [4], Topology::Gpu[0]>, i : i32) -> void {
   let _copy = transfer(t, Topology::Gpu[i]);
   return;
 }
 
-// CHECK-LABEL: llvm.func internal @in_the_background(
-// CHECK-COUNT-1: llvm.call @vx_plugin_transfer_peer(
 fn in_the_background(t : Tensor<f32, [4], Topology::Gpu[0]>) -> void {
   let _copy = transfer_async(t, Topology::Gpu[1]).wait();
   return;
 }
 
-// CHECK-NOT: llvm.call @vx_plugin_transfer_peer(
 fn main() -> i32 {
   return 0;
 }

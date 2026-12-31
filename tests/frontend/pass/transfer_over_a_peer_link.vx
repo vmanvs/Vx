@@ -34,7 +34,7 @@
 // JSON-NEXT: {"path": ["FAST_RAM", "FAST_RAM"], "source_device": "Fast[0]", "target_device": "Fast[1]", "edges": [{"from": "FAST_RAM", "to": "FAST_RAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 2560, "derived_unit": "ps", "cost_source": "link_rate",
 // A link with a cost that has no unit, and no other way.
 // JSON-NEXT: {"path": ["RING_RAM", "RING_RAM"], "source_device": "Ring[0]", "target_device": "Ring[1]", "edges": [{"from": "RING_RAM", "to": "RING_RAM", "cost": 40}], "total_cost": 40, "bytes": 1024, "derived_cost": null,
-// JSON-NEXT: ],
+// JSON-NEXT: {{^ *\],$}}
 
 Memory CPU_DRAM {}
 Memory HBM { capacity: 1 GiB, managed: explicit, scope: device }

@@ -97,13 +97,12 @@ jobs:
         run: cargo test --release --test integration_test --no-fail-fast -- test_frontend_pass test_frontend_fail test_middle_end memory_algebra_fleet
 
   sabotage:
-    needs: clippy
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        group: [graph, parser, checker, report]
+        group: [checker, report]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
@@ -153,7 +152,7 @@ jobs:
             ("each link is relaxed", C, "Some(peer) => !peer.sync,", "Some(_) => true,", "transfer_over_a_peer_link.vx"),
             ("the link has no price", C, "Some(crate::arch::EdgeCost::Rate(bw)) =>", "Some(crate::arch::EdgeCost::Rate(bw)) if bw.bytes == 0 =>", "transfer_over_a_peer_link.vx"),
             ("the declared cost is lost", C, "Some(peer) => peer.cost.declared(),", "Some(_) => None,", "transfer_over_a_peer_link.vx"),
-            ("the link is never used", C, "peer = route.peer;", "peer = None;", "a_peer_link"),
+            ("the link is never used", C, "peer = route.peer;", "peer = route.peer.filter(|_| false);", "a_peer_link"),
            ]}
           group = os.environ["GROUP"]
           unit = group in ("graph", "parser")

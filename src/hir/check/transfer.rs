@@ -2080,8 +2080,8 @@ impl<'a> TypeChecker<'a> {
                 let note = match unnamed {
                     _ if !cross_device => None,
                     Some((end, t)) if has_peer(t) => Some(format!(
-                        "the `peer` link of '{t}' connects two named devices; name the {end} \
-                         device, such as `Topology::{t}[0]`"
+                        "the `peer` link of '{t}' connects two named devices; write the {end} as \
+                         `Topology::{t}[i]`, where `i` is the number of its device"
                     )),
                     _ if self.transfer_cost_graph.has_self_edge(&source_mem) => Some(format!(
                         "a self-edge on '{}' is not a peer link; add `peer` to declare a link \
