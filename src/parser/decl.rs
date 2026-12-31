@@ -726,6 +726,9 @@ impl<'a> Parser<'a> {
         let mut count: Option<u64> = None;
         let mut isa: Option<crate::symbol::Symbol> = None;
         let mut features: Option<Vec<crate::symbol::Symbol>> = None;
+        // The `peer` marker and the memory of each `peer` edge. `memory:` and `count:` can come
+        // later, so the end of the declaration checks them.
+        let mut peers = Vec::new();
 
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
             // `transfer Memory::<From> -> Memory::<To> : <cost> [relaxed|sync]` -- a declared
@@ -750,41 +753,12 @@ impl<'a> Parser<'a> {
                 // grade (default synchronizing), and `copy_engine` -- the declaration that a
                 // hardware engine (a DMA, Ampere's cp.async) can drive this hop. `copy_engine`
                 // is what makes `raw::async_copy` legal in a lowering for this edge (Vx#353).
+                // `peer` declares a link between two devices of this topology.
                 let mut sync = true;
                 let mut copy_engine = false;
-                // `latency: 10 us` is a fixed time that each transfer adds to its cost.
-                let mut latency_ps = None;
+                let mut peer = None;
                 while let TokenType::Identifier(s) = &self.peek().kind {
                     match *s {
-                        "latency" => {
-                            let marker = self.peek().clone();
-                            self.advance();
-                            self.consume(
-                                &TokenType::Colon,
-                                "Expected ':' after 'latency' in transfer clause",
-                            )?;
-                            let refusal = match cost {
-                                _ if latency_ps.is_some() => {
-                                    Some("duplicate `latency:` in transfer clause")
-                                }
-                                crate::arch::EdgeCost::Fixed(_) => Some(
-                                    "`latency:` needs a bandwidth or `shared`, not a unitless cost",
-                                ),
-                                crate::arch::EdgeCost::Rate(bw)
-                                    if bw.per == crate::syntax::RatePer::Cycle =>
-                                {
-                                    Some(
-                                        "`latency:` is in time units and cannot be added to a \
-                                         `B/cyc` rate",
-                                    )
-                                }
-                                _ => None,
-                            };
-                            if let Some(message) = refusal {
-                                return Err(self.error_at(&marker, message));
-                            }
-                            latency_ps = Some(self.parse_latency()?);
-                        }
                         "relaxed" => {
                             self.advance();
                             sync = false;
@@ -797,8 +771,43 @@ impl<'a> Parser<'a> {
                             self.advance();
                             copy_engine = true;
                         }
+                        "peer" => {
+                            peer.get_or_insert(self.peek().clone());
+                            self.advance();
+                        }
                         _ => break,
                     }
+                }
+                let is_peer = peer.is_some();
+                if let Some(marker) = peer {
+                    use crate::arch::EdgeCost;
+                    let refusal = match cost {
+                        _ if from != to => Some(
+                            "a `peer` transfer goes from a memory to the same memory on another \
+                             device, so both sides must name the same memory",
+                        ),
+                        EdgeCost::Shared => Some(
+                            "a `peer` transfer cannot be `shared`: each device has its own copy \
+                             of the memory",
+                        ),
+                        EdgeCost::Derived => Some(
+                            "a `peer` transfer needs a cost, such as `: 450 GB/s`: the \
+                             `bandwidth:` of the memory does not give the speed of the link",
+                        ),
+                        EdgeCost::Rate(bw) if bw.per == crate::syntax::RatePer::Cycle => Some(
+                            "a `peer` transfer needs a rate in time, such as `450 GB/s`: two \
+                             devices share no clock, so `B/cyc` gives no speed",
+                        ),
+                        _ if copy_engine => Some(
+                            "a `peer` transfer cannot be `copy_engine`: that marker is for a \
+                             custom `impl Transfer`, which a `peer` transfer cannot have",
+                        ),
+                        _ => None,
+                    };
+                    if let Some(message) = refusal {
+                        return Err(self.error_at(&marker, message));
+                    }
+                    peers.push((marker, from.clone()));
                 }
                 transfers.push(crate::arch::TransferEdge {
                     from,
@@ -806,7 +815,7 @@ impl<'a> Parser<'a> {
                     cost,
                     sync,
                     copy_engine,
-                    latency_ps,
+                    peer: is_peer,
                 });
                 self.match_token(&TokenType::Comma);
                 continue;
@@ -981,13 +990,6 @@ impl<'a> Parser<'a> {
                     features = Some(listed);
                 }
 
-                "latency" => {
-                    return Err(self.error(
-                        "`latency:` belongs on a `transfer` clause before the comma, not as a \
-                         topology field",
-                    ))
-                }
-
                 other => return Err(self.error(&format!("Unknown topology field '{}'", other))),
             }
             self.match_token(&TokenType::Comma);
@@ -1001,6 +1003,24 @@ impl<'a> Parser<'a> {
             Some(s) => s,
             None => return Err(self.error("topology declaration needs a `memory:` field")),
         };
+        for (marker, space) in &peers {
+            if count.unwrap_or(1) < 2 {
+                return Err(self.error_at(
+                    marker,
+                    "a `peer` transfer connects two devices, so the topology needs `count: 2` or \
+                     more",
+                ));
+            }
+            if *space != default_space {
+                let message = format!(
+                    "a `peer` transfer connects the `memory:` of the devices, which is \
+                     `Memory::{}`, not `Memory::{}`",
+                    default_space.name(),
+                    space.name()
+                );
+                return Err(self.error_at(marker, &message));
+            }
+        }
         if chip.is_some() && arch.as_ref().map(|a| a.as_ref()) != Some("nvptx64") {
             return Err(self.error("`chip:` names an NVIDIA GPU, so it needs `arch: nvptx64`"));
         }
@@ -1409,30 +1429,6 @@ impl<'a> Parser<'a> {
                 "`clock: {} {}` is not a whole number of hertz ({:?})",
                 mantissa, unit_str, e
             ))
-        })
-    }
-
-    /// The time after `latency:`, such as `10 us`, in picoseconds.
-    fn parse_latency(&mut self) -> ParseResult<'a, u64> {
-        use crate::units::{TimeUnit, UnitError};
-        let mantissa = self.parse_number_text("a latency")?;
-        let token = self.peek().clone();
-        let unit = match token.kind {
-            TokenType::Identifier(s) => TimeUnit::parse(s),
-            _ => None,
-        };
-        let Some(unit) = unit else {
-            let message = format!("`latency:` needs a time unit ({})", TimeUnit::ALL);
-            return Err(self.error_at(&token, &message));
-        };
-        self.advance();
-        crate::units::to_picoseconds(&mantissa, unit).map_err(|e| {
-            let why = match e {
-                UnitError::Malformed => "not a decimal number",
-                UnitError::Overflow => "too large to represent in picoseconds",
-                UnitError::NotWholeBytes => "not a whole number of picoseconds",
-            };
-            self.error_at(&token, &format!("the latency `{mantissa}` is {why}"))
         })
     }
 

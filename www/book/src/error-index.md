@@ -22,9 +22,9 @@ the test suite has one, a program that triggers it.
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4020` (20 codes)
 - [Safety Errors](#safety-errors) — `E5001`–`E5009` (9 codes)
-- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6047` (47 codes)
+- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8103` (23 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8103` (24 codes)
 
 ## Warnings
 
@@ -275,7 +275,6 @@ Raised by the placement and capacity rules — the checks that make Vx different
 | [`E6044`](/errors/E6044/) | A register budget (`max_registers`) that is 0 or greater than 255. |
 | [`E6045`](/errors/E6045/) | A `where Reachable<A, B>` clause that the compiler cannot check. A side is a bare name that is not a topology parameter of the function, a `Topology::X` that is not a parameter and not a declared or built-in topology, or `Topology::Current`. Or the clause is on a method, and a call of a method does not check it. Write a parameter (`<D : Topology>`) or a topology such as `Topology::CPU`, on a function that is not a method. |
 | [`E6046`](/errors/E6046/) | An unsatisfied `where Reachable<A, B>` clause whose two sides are fixed topologies: the cost graph has no transfer path from A's default memory to B's. The compiler checks such a clause at the declaration, because no call can change its sides. Add a `transfer` edge to the topology, or remove the clause. |
-| [`E6047`](/errors/E6047/) | A `transfer` edge declares a `latency:`, and the compiler has no time to add it to. The edge declares no cost, so its cost comes from the `bandwidth:` of the memories. Either they give no cost, or each of them is in `B/cyc`, which gives a number of cycles. Give the edge a bandwidth such as `: 64 GB/s`, change the `bandwidth:` of the memories, or remove `latency:`. |
 
 ## Tensor/Math Errors
 
@@ -315,6 +314,7 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8019`](/errors/E8019/) | The compiler cannot prove the invariant of a type in the file that declares the type. A function of that file assumes the invariant for each value of the type that it gets. At each `return`, the invariant must hold again for the value that the function returns, and for each value behind a `&mut` parameter. Each struct literal of the type must also give a value for which the invariant holds. Add a check, such as an `if` that stops the program, so that the compiler knows the invariant holds. |
 | [`E8020`](/errors/E8020/) | A call of a function with `without invariant` from another file. Such a function gets and gives back values whose invariant may not hold, so only the file that declares it can call it. Code in another file calls a function of that file without the clause. |
 | [`E8021`](/errors/E8021/) | A function that changes a `&` tensor parameter with an atomic operation, but has no `ensures atomic(t)` for it. An atomic operation is a call whose function says `atomic` for that argument, as the element atomics of `core::sync::atomic` do, or an `mlir!` block with `ensures : [atomic(t)]`. A task sees what a call does to a tensor only in the signature of the function. So the clause tells it that the call changes the tensor, and another task may then use the tensor only in atomic operations. |
+| [`E8022`](/errors/E8022/) | An `old(..)` that the prover cannot read. `old(p)` is the parameter `p` as it was where the function starts, so only an `ensures` can use it. It takes the name of one parameter, and the prover reads it only as an integer, such as `old(c).n` for a field `n : i32`. |
 | [`E8101`](/errors/E8101/) | A branch, a division, a shift amount or an index depends on a secret value. The time of each of these can depend on the value, so the time can show the secret. A value is secret when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables. Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use masks. Call `declassify` first if the value can be public. |
 | [`E8103`](/errors/E8103/) | A function of `core::ct` returns a value that depends on a secret as a plain number or a `bool`. The value then leaves `core::ct` without the type that protects it. Return a `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain value. |
 

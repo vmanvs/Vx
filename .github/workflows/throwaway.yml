@@ -1,4 +1,4 @@
-name: Throwaway check of transfer edge latency
+name: Throwaway check of peer links
 
 on:
   push:
@@ -7,42 +7,190 @@ on:
 env:
   VX_VERSION_WITH_COMMIT: 1
   RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+  LLVM_KEY: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
+  FIXTURES: >-
+    tests/frontend/pass/transfer_over_a_peer_link.vx
+    tests/frontend/fail/transfer_over_a_peer_link_from_an_unnamed_device.vx
+    tests/frontend/fail/transfer_over_a_relaxed_peer_link.vx
+    tests/middle_end/fail/transfer_impl_on_a_peer_link.vx
+    tests/middle_end/pass/a_peer_link_needs_no_host.vx
+    tests/frontend/fail/transfer_between_devices_with_no_path.vx
 
 jobs:
-  unit:
-    name: Unit tests (${{ matrix.side }})
+  text:
     runs-on: ubuntu-26.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - side: staged
-            repo: ${{ github.repository }}
-            ref: ${{ github.sha }}
-          - side: baseline
-            repo: vx-lang/Vx
-            ref: 420e398b313451c1fb170c7edf7ce893a38ab490
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
         with:
-          repository: ${{ matrix.repo }}
-          ref: ${{ matrix.ref }}
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - if: ${{ !cancelled() }}
+        run: |
+          pipx install mdformat
+          mdformat --check docs/ README.md
+
+  clippy:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+        with:
+          components: clippy
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ env.LLVM_KEY }}
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  unit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
       - uses: ./.github/actions/use-own-llvm
         with:
-          key: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
-      - name: Build
-        run: |
+          key: ${{ env.LLVM_KEY }}
+      - run: |
           cargo build
           scripts/build_solver_library.sh target/debug/vxc
-      - name: Unit tests
-        run: cargo test --workspace --lib --no-fail-fast
-      - name: The two unexplained tests, three more times
-        if: ${{ !cancelled() }}
+      - run: cargo test --workspace --lib --no-fail-fast
+
+  harness:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ env.LLVM_KEY }}
+      - name: Build
         run: |
+          cargo build --release --workspace
+          scripts/build_solver_library.sh target/release/vxc
+      - name: Each RUN line
+        run: |
+          cat > "$RUNNER_TEMP/lines.sh" <<'S'
           bad=0
-          for i in 1 2 3; do
-            cargo test -p vxc --lib -- --nocapture sizeof_is_the_stored_size memalg_constructs_are_deterministic || bad=1
+          for f in "$@"; do
+            while IFS= read -r cmd; do
+              if out=$(timeout 120 bash -c "${cmd//%s/$f}" < /dev/null 2>&1); then echo "PASS $f"; else echo "FAIL $f: $cmd"; echo "$out" | head -40; bad=1; fi
+            done < <(sed -n 's|^// RUN: ||p' "$f")
           done
           exit $bad
+          S
+          export PATH="$PWD/target/release:$PATH"
+          bash "$RUNNER_TEMP/lines.sh" $FIXTURES tests/frontend/pass/transfer_between_devices_of_a_topology.vx \
+            tests/optimizations/pass/a_copy_in_the_same_gpu_memory_is_a_device_copy.vx \
+            tests/middle_end/pass/a_transfer_names_the_memory_of_its_source.vx
+      - name: vx-format
+        if: ${{ !cancelled() }}
+        run: ./target/release/vx-format --check $FIXTURES
+      - name: Documentation examples
+        if: ${{ !cancelled() }}
+        run: python3 scripts/tools/check_doc_examples.py
+      - name: Fixture tests
+        if: ${{ !cancelled() }}
+        run: cargo test --release --test integration_test --no-fail-fast -- test_frontend_pass test_frontend_fail test_middle_end memory_algebra_fleet
+
+  sabotage:
+    needs: clippy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [graph, parser, checker, report]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+      - uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ env.LLVM_KEY }}
+      - name: Break one thing at a time
+        env:
+          GROUP: ${{ matrix.group }}
+          CARGO_INCREMENTAL: 1
+        run: |
+          cat > "$RUNNER_TEMP/s.py" <<'PY'
+          import os, re, subprocess, sys
+          A, D, C, T = "src/arch.rs", "src/parser/decl.rs", "src/hir/check/transfer.rs", "src/hir/decl_check/topology.rs"
+          STAGED = "let staged = self.search_via_other_space(space, priced_only);"
+          G = {
+           "graph": [
+            ("any topology lends its link", A, "self.descriptor(topology)\n            .into_iter()\n", "self.descriptors.values().filter(|_| topology != &syntax::TopologyKind::CPU)\n", "only_the_topology_that_declares"),
+            ("no other route drops the link", A, STAGED, "let staged = Some(self.search_via_other_space(space, priced_only)?);", "a_peer_link_needs_no_other_edge"),
+            ("the link loses a tie", A, "key <= *other", "key < *other", "used_when_it_is_the_cheapest"),
+            ("the slowest link is chosen", A, ".min_by_key(|(key, _)| *key);\n            let staged", ".max_by_key(|(key, _)| *key);\n            let staged", "the_best_of_two"),
+            ("links are in the graph of spaces", A, "desc.transfers.iter().filter(|e| !e.peer)", "desc.transfers.iter()", "stays_out_of_the_graph"),
+            ("a relaxed link grades a copy in one device", A, "!e.peer && &e.from == from && &e.to == to && !e.sync", "&e.from == from && &e.to == to && !e.sync", "stays_out_of_the_graph"),
+            ("a plain self-edge is a link", A, "e.peer && &e.from == space && &e.to == space", "&e.from == space && &e.to == space", "a_self_edge_without_peer"),
+           ],
+           "parser": [(n, D, a, b, t) for n, a, b, t in [
+            ("two memories", "_ if from != to =>", "_ if false && from != to =>", "a_wrong_peer"),
+            ("shared", "EdgeCost::Shared => Some(\n                            \"a `peer`", "EdgeCost::Shared if false => Some(\n                            \"a `peer`", "a_wrong_peer"),
+            ("no cost", "EdgeCost::Derived => Some(", "EdgeCost::Derived if false => Some(", "a_wrong_peer"),
+            ("cycles", "EdgeCost::Rate(bw) if bw.per", "EdgeCost::Rate(bw) if false && bw.per", "a_wrong_peer"),
+            ("copy engine", "_ if copy_engine =>", "_ if false && copy_engine =>", "a_wrong_peer"),
+            ("one device", "if count.unwrap_or(1) < 2", "if false && count.unwrap_or(1) < 2", "a_wrong_peer"),
+            ("no count is two", "if count.unwrap_or(1) < 2", "if count.unwrap_or(2) < 2", "a_wrong_peer"),
+            ("other memory", "if *space != default_space", "if false && *space != default_space", "a_wrong_peer"),
+            ("points at the last marker", "peer.get_or_insert(self.peek().clone());", "peer = Some(self.peek().clone());", "a_wrong_peer"),
+            ("sync is lost", "                    peer: is_peer,", "                    peer: false,", "takes_markers_and_fields"),
+           ]],
+           "checker": [
+            ("the target topology is not compared", C, ".filter(|t| target_device.topology() == Some(*t))\n", "\n", "transfer_over_a_peer_link.vx"),
+            ("a lowering is chosen for a link", C, "if single_hop && edge.peer.is_none()", "if single_hop", "transfer_impl_on_a_peer_link.vx"),
+            ("a link counts as an edge for impl", T, "!e.peer && e.from == t.from", "e.from == t.from", "transfer_impl_on_a_peer_link.vx"),
+            ("no note about the device name", C, "Some((end, t)) if has_peer(t) =>", "Some((end, t)) if false && has_peer(t) =>", "from_an_unnamed_device.vx"),
+            ("no note about a self-edge", C, "_ if self.transfer_cost_graph.has_self_edge(&source_mem) =>", "_ if false && self.transfer_cost_graph.has_self_edge(&source_mem) =>", "transfer_between_devices_with_no_path.vx"),
+           ],
+           "report": [
+            ("a relaxed link is safe", C, "Some(peer) => !peer.sync,", "Some(_) => false,", "transfer_over_a_relaxed_peer_link.vx"),
+            ("each link is relaxed", C, "Some(peer) => !peer.sync,", "Some(_) => true,", "transfer_over_a_peer_link.vx"),
+            ("the link has no price", C, "Some(crate::arch::EdgeCost::Rate(bw)) =>", "Some(crate::arch::EdgeCost::Rate(bw)) if bw.bytes == 0 =>", "transfer_over_a_peer_link.vx"),
+            ("the declared cost is lost", C, "Some(peer) => peer.cost.declared(),", "Some(_) => None,", "transfer_over_a_peer_link.vx"),
+            ("the link is never used", C, "peer = route.peer;", "peer = None;", "a_peer_link"),
+           ]}
+          group = os.environ["GROUP"]
+          unit = group in ("graph", "parser")
+          def sh(c): return subprocess.run(c, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+          def check():
+              if unit:
+                  r = sh("cargo test -p vxc --lib peer")
+                  fails = re.findall(r"^test (\S+) \.\.\. FAILED", r.stdout, re.M)
+                  built = "running " in r.stdout
+                  why = re.findall(r"panicked at .*\n(?:.*\n){1,4}", r.stdout)
+                  return built, fails, why
+              r = sh("cargo build")
+              if r.returncode: print(r.stdout[-3000:]); return False, [], []
+              fails, why = [], []
+              for f in os.environ["FIXTURES"].split():
+                  for line in open(f):
+                      if line.startswith("// RUN: "):
+                          q = sh("timeout 120 bash -c '%s' < /dev/null" % line[8:].strip().replace("%s", f).replace("'", "'\\''"))
+                          if q.returncode: fails.append(f); why.append(q.stdout[:700])
+              return True, fails, why
+          assert sh("cargo build && scripts/build_solver_library.sh target/debug/vxc").returncode == 0
+          os.environ["PATH"] = os.getcwd() + "/target/debug:" + os.environ["PATH"]
+          built, fails, why = check()
+          print("CLEAN", built, fails, *why, sep="\n", flush=True)
+          bad = not built or bool(fails)
+          for name, path, old, new, want in G[group]:
+              src = open(path).read()
+              if src.count(old) != 1:
+                  print("NOT APPLIED", name, src.count(old)); bad = True; continue
+              open(path, "w").write(src.replace(old, new))
+              built, fails, why = check()
+              open(path, "w").write(src)
+              ok = built and any(want in f for f in fails)
+              bad |= not ok
+              print("\n#### %s: %s -> %s" % ("CAUGHT" if ok else "MISSED", name, sorted(set(fails)) if built else "DID NOT BUILD"))
+              for w in why: print("   ", w.strip()[:500].replace("\n", "\n    "))
+              sys.stdout.flush()
+          sys.exit(bad)
+          PY
+          python3 "$RUNNER_TEMP/s.py"

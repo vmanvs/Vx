@@ -689,7 +689,7 @@ mod tests {
                 cost: crate::arch::EdgeCost::Fixed(7),
                 sync: true,
                 copy_engine: false,
-                latency_ps: None,
+                peer: false,
             }]
         );
     }
@@ -714,9 +714,97 @@ mod tests {
                 cost: crate::arch::EdgeCost::Derived,
                 sync: false,
                 copy_engine: true,
-                latency_ps: None,
+                peer: false,
             }]
         );
+    }
+
+    /// Parses `Topology T { <fields> }`. An error gives its message and the text that it points at.
+    fn parse_topology_fields(
+        fields: &str,
+    ) -> Result<Vec<crate::arch::TransferEdge>, (String, String)> {
+        let src = format!("Topology T {{ {fields} }}");
+        let mut lexer = Lexer::new(&src);
+        let tokens = lexer.tokenize();
+        let result = Parser::new(&tokens, &src).parse_topology_decl();
+        result.map(|d| d.descriptor.transfers).map_err(|e| {
+            let ParserError::Custom { message, token } = e else {
+                panic!("the parser gave another kind of error");
+            };
+            (message, src[token.column - 1..].to_string())
+        })
+    }
+
+    #[test]
+    fn a_peer_transfer_takes_markers_and_fields_in_any_order() {
+        const LINK: &str = "transfer Memory::GPU_HBM -> Memory::GPU_HBM : 450 GB/s";
+        for (markers, sync) in [
+            ("peer", true),
+            ("peer peer", true),
+            ("sync peer", true),
+            ("peer relaxed", false),
+            ("relaxed peer", false),
+        ] {
+            for fields in [
+                format!("count: 2, memory: Memory::GPU_HBM, {LINK} {markers}"),
+                format!("{LINK} {markers}, memory: Memory::GPU_HBM, count: 2"),
+            ] {
+                let edges = parse_topology_fields(&fields).unwrap();
+                assert_eq!(edges.len(), 1, "{fields}");
+                assert!(edges[0].peer, "{fields}");
+                assert_eq!(edges[0].sync, sync, "{fields}");
+            }
+        }
+        let edges = parse_topology_fields(&format!("count: 2, memory: Memory::GPU_HBM, {LINK}"));
+        assert!(!edges.unwrap()[0].peer);
+    }
+
+    #[test]
+    fn a_wrong_peer_transfer_is_an_error_at_the_marker() {
+        for (count, link, expected) in [
+            (
+                2,
+                "GPU_HBM -> Memory::CPU_DRAM : 64 GB/s",
+                "must name the same memory",
+            ),
+            (
+                2,
+                "GPU_HBM -> Memory::GPU_HBM : shared",
+                "cannot be `shared`",
+            ),
+            (2, "GPU_HBM -> Memory::GPU_HBM", "needs a cost"),
+            (
+                2,
+                "GPU_HBM -> Memory::GPU_HBM : 64 B/cyc",
+                "needs a rate in time",
+            ),
+            (
+                2,
+                "GPU_HBM -> Memory::GPU_HBM : 9 copy_engine",
+                "cannot be `copy_engine`",
+            ),
+            (
+                1,
+                "GPU_HBM -> Memory::GPU_HBM : 450 GB/s",
+                "needs `count: 2` or more",
+            ),
+            (
+                2,
+                "Local_SRAM -> Memory::Local_SRAM : 450 GB/s",
+                "which is `Memory::GPU_HBM`, not `Memory::Local_SRAM`",
+            ),
+        ] {
+            let fields = format!(
+                "transfer Memory::{link} peer relaxed peer, memory: Memory::GPU_HBM, count: {count}"
+            );
+            let (message, at) = parse_topology_fields(&fields).unwrap_err();
+            assert!(message.contains(expected), "{link}: {message}");
+            assert!(at.starts_with("peer relaxed peer"), "{link}: {at}");
+        }
+        let no_count = "memory: Memory::GPU_HBM, \
+                        transfer Memory::GPU_HBM -> Memory::GPU_HBM : 450 GB/s peer";
+        let (message, _) = parse_topology_fields(no_count).unwrap_err();
+        assert!(message.contains("needs `count: 2` or more"), "{message}");
     }
 
     /// The four edge-cost forms. An edge carries exactly one cost source, so the
@@ -760,81 +848,6 @@ mod tests {
         // `shared`: both sides address one memory, so the hop copies nothing.
         let e = edges("Topology T { memory: Memory::GPU_HBM, transfer Memory::GPU_HBM -> Memory::CPU_DRAM : shared }");
         assert_eq!(e[0].cost, EdgeCost::Shared);
-    }
-
-    /// The latency in picoseconds of each edge from `transfer Memory::CPU_DRAM -> Memory::GPU_HBM`
-    /// plus `rest`, or the error.
-    fn latencies(rest: &str) -> Result<Vec<Option<u64>>, String> {
-        let src = format!(
-            "Topology T {{ memory: Memory::GPU_HBM, \
-             transfer Memory::CPU_DRAM -> Memory::GPU_HBM {rest} }}"
-        );
-        let mut lexer = Lexer::new(&src);
-        let tokens = lexer.tokenize();
-        let mut parser = Parser::new(&tokens, &src);
-        parser
-            .parse_topology_decl()
-            .map(|t| {
-                t.descriptor
-                    .transfers
-                    .iter()
-                    .map(|e| e.latency_ps)
-                    .collect()
-            })
-            .map_err(|e| format!("{e:?}"))
-    }
-
-    #[test]
-    fn a_transfer_edge_can_have_a_latency() {
-        for (rest, latency) in [
-            (": 64 GB/s", None),
-            (": 64 GB/s latency: 10 us", Some(10_000_000)),
-            (": shared latency: 5 us", Some(5_000_000)),
-            ("latency: 20 ns", Some(20_000)),
-            ("latency: 0 ns", Some(0)),
-            // The markers come in any order.
-            (
-                ": 64 GB/s relaxed latency: 1.5 us copy_engine",
-                Some(1_500_000),
-            ),
-            (
-                ": 64 GB/s latency: 2 ms copy_engine relaxed",
-                Some(2_000_000_000),
-            ),
-        ] {
-            assert_eq!(latencies(rest), Ok(vec![latency]), "{rest}");
-        }
-        // The latency belongs to its own edge only.
-        assert_eq!(
-            latencies("latency: 1 ns, transfer Memory::GPU_HBM -> Memory::CPU_DRAM : shared"),
-            Ok(vec![Some(1_000), None])
-        );
-    }
-
-    #[test]
-    fn a_wrong_latency_is_an_error_that_says_why() {
-        for (rest, why) in [
-            ("latency: 1 ns latency: 2 ns", "duplicate `latency:`"),
-            ("latency 1 ns", "Expected ':' after 'latency'"),
-            ("latency: 1", "needs a time unit (ns/us/ms)"),
-            ("latency: 1 ps", "needs a time unit (ns/us/ms)"),
-            ("latency: 1 s", "needs a time unit (ns/us/ms)"),
-            ("latency: 1 US", "needs a time unit (ns/us/ms)"),
-            ("latency: 0.0001 ns", "not a whole number of picoseconds"),
-            (
-                "latency: 99999999999 ms",
-                "too large to represent in picoseconds",
-            ),
-            (": 300 latency: 1 ns", "not a unitless cost"),
-            (
-                ": 128 B/cyc latency: 1 ns",
-                "cannot be added to a `B/cyc` rate",
-            ),
-            (": 64 GB/s, latency: 1 ns", "before the comma"),
-        ] {
-            let error = latencies(rest).unwrap_err();
-            assert!(error.contains(why), "{rest}: {error}");
-        }
     }
 
     #[test]

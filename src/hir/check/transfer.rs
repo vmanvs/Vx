@@ -36,6 +36,8 @@ pub(crate) struct ResolvedEdge {
     /// Every space the value passes through, source first. More than two means the transfer is
     /// staged, and gets rewritten into a chain of single hops.
     pub path: Vec<MemorySpace>,
+    /// The declared link that a direct transfer between two devices takes.
+    pub peer: Option<crate::arch::TransferEdge>,
     /// The cost graph's total for the route, which is the reachability cost rather than the
     /// bandwidth-derived one below.
     pub graph_cost: u32,
@@ -970,9 +972,7 @@ impl<'a> TypeChecker<'a> {
         let never_read = !self.traffic.consumed_by_transfer
             && match self.current_assignment_target.name() {
                 Some(name) => {
-                    let local = (self.current_let_local.as_ref())
-                        .filter(|(n, _)| n.as_ref() == name)
-                        .map(|(_, l)| *l);
+                    let local = self.current_assignment_target.local();
                     !self.borrow.is_variable_ever_read(name, local)
                 }
                 None => false,
@@ -1824,8 +1824,11 @@ impl<'a> TypeChecker<'a> {
         let copies_a_borrow = !t.is_async && matches!(&*t.expr, Expr::Borrow(_));
         let before = copies_a_borrow.then(|| {
             let target = self.current_assignment_target.clone();
-            if let AssignmentTarget::BorrowHolder { name, .. } = &target {
-                self.current_assignment_target = AssignmentTarget::ValueOnly(name.clone());
+            if let AssignmentTarget::BorrowHolder { name, local, .. } = &target {
+                self.current_assignment_target = AssignmentTarget::ValueOnly {
+                    name: name.clone(),
+                    local: *local,
+                };
             }
             (target, self.borrow.snapshot())
         });
@@ -1936,12 +1939,92 @@ impl<'a> TypeChecker<'a> {
             );
         }
 
-        let mut path_result = if cross_device {
+        // Bandwidth-derived roofline cost (bytes / bandwidth along the hierarchy). When the
+        // memory declarations make it computable it becomes the transfer's cost (emitted on
+        // `vx.transfer`); otherwise the fixed cost-graph value is kept. This does not touch
+        // reachability/seam, which still use `transfer_path` below.
+        // Two ways a hop's cost can be known, and exactly one applies per edge (E6013): a
+        // bandwidth declared on the *link* (`transfer A -> B : 64 GB/s`), or the roofline
+        // derived from the endpoints' own bandwidths along the containment tree. The link rate
+        // is checked first because it exists precisely where the containment walk cannot help
+        // -- a host<->device hop whose endpoints do not nest.
+        // How many bytes this transfer moves. Recorded, not just consumed: a harvested cost is
+        // uninterpretable without the size it is a cost *of*, and S4's freeze artifact is this
+        // record.
+        let moved_bytes: Option<u64> = Self::tensor_of(&inner_ty)
+            .and_then(|(e, d)| crate::hir::memory::static_tensor_bytes(e, d));
+
+        // Same-space transfers do not read a self-edge link rate: a same-device copy is local, and
+        // a cross-device transfer takes a `peer` edge, priced below, or stages through another space.
+        let link_bw = if source_mem == target_mem {
+            None
+        } else {
+            self.transfer_cost_graph.link_rate(&source_mem, &target_mem)
+        };
+        let shared = source_mem != target_mem
+            && self
+                .transfer_cost_graph
+                .is_shared_edge(&source_mem, &target_mem);
+        let derived: Option<crate::hir::memory::DerivedCost> = moved_bytes.and_then(|bytes| {
+            if shared {
+                return Some(crate::hir::memory::DerivedCost {
+                    value: 0,
+                    per: crate::syntax::RatePer::Second,
+                });
+            }
+            link_bw
+                .and_then(|bw| {
+                    crate::hir::memory::hop_cost(bytes, bw)
+                        .map(|value| crate::hir::memory::DerivedCost { value, per: bw.per })
+                })
+                .or_else(|| {
+                    crate::hir::memory::MemoryHierarchy::build(self.env.memories.values().copied())
+                        .derived_transfer_cost(&source_mem, &target_mem, bytes)
+                })
+        });
+        let derived_cost = derived.map(|d| d.value);
+        let derived_unit = derived.map(|d| d.per);
+        let cost_source = derived.map(|_| {
+            if shared {
+                crate::report::CostSource::Shared
+            } else if link_bw.is_some() {
+                crate::report::CostSource::LinkRate
+            } else {
+                crate::report::CostSource::Containment
+            }
+        });
+
+        // A `peer` edge connects the devices of one topology. Another topology can hold the same
+        // space, and an end with no named device can be the same device as the other end.
+        let one_topology = (source_device.topology())
+            .filter(|t| target_device.topology() == Some(*t))
+            .map(crate::syntax::TopologyKind::from_name);
+        let mut peer = None;
+        let mut path_result = if let (true, Some(topology)) = (cross_device, &one_topology) {
+            self.transfer_cost_graph
+                .cross_device_transfer_path(topology, &source_mem)
+                .map(|route| {
+                    peer = route.peer;
+                    (route.weight, route.path)
+                })
+        } else if cross_device {
             self.transfer_cost_graph
                 .transfer_path_via_other_space(&source_mem)
         } else {
             self.transfer_cost_graph
                 .transfer_path(&source_mem, &target_mem)
+        };
+
+        let (derived_cost, derived_unit, cost_source) = match peer.as_ref().map(|e| e.cost) {
+            Some(crate::arch::EdgeCost::Rate(bw)) => {
+                let cost = moved_bytes.and_then(|b| crate::hir::memory::hop_cost(b, bw));
+                (
+                    cost,
+                    cost.map(|_| bw.per),
+                    cost.map(|_| crate::report::CostSource::LinkRate),
+                )
+            }
+            _ => (derived_cost, derived_unit, cost_source),
         };
 
         // Sub-spaces have no transfer edges of their own (SMEM/TMEM); a transfer into or
@@ -1984,13 +2067,32 @@ impl<'a> TypeChecker<'a> {
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
                 );
-                if cross_device && self.transfer_cost_graph.has_self_edge(&source_mem) {
+                // The end that names no device, and the topology of the end that names one.
+                let unnamed = match (source_device.topology(), target_device.topology()) {
+                    (None, Some(t)) => Some(("source", t)),
+                    (Some(t), None) => Some(("target", t)),
+                    _ => None,
+                };
+                let has_peer = |t: &str| {
+                    let kind = crate::syntax::TopologyKind::from_name(t);
+                    self.transfer_cost_graph.has_peer_edge(&kind, &source_mem)
+                };
+                let note = match unnamed {
+                    _ if !cross_device => None,
+                    Some((end, t)) if has_peer(t) => Some(format!(
+                        "the `peer` link of '{t}' connects two named devices; name the {end} \
+                         device, such as `Topology::{t}[0]`"
+                    )),
+                    _ if self.transfer_cost_graph.has_self_edge(&source_mem) => Some(format!(
+                        "a self-edge on '{}' is not a peer link; add `peer` to declare a link \
+                         between devices",
+                        source_mem.name()
+                    )),
+                    _ => None,
+                };
+                if let Some(note) = note {
                     err.notes.push(crate::diagnostic::Note {
-                        message: format!(
-                            "a self-edge on '{}' does not declare a peer link between devices yet",
-                            source_mem.name()
-                        )
-                        .into(),
+                        message: note.into(),
                         span: None,
                     });
                 }
@@ -2042,17 +2144,6 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let (graph_cost, path) = path_result.unwrap();
-
-        // How many bytes this transfer moves. Recorded, not just consumed: a harvested cost is
-        // uninterpretable without the size it is a cost *of*, and S4's freeze artifact is this
-        // record.
-        let moved_bytes: Option<u64> = Self::tensor_of(&inner_ty)
-            .and_then(|(e, d)| crate::hir::memory::static_tensor_bytes(e, d));
-        let derived =
-            moved_bytes.and_then(|bytes| self.edge_cost(&source_mem, &target_mem, &path, bytes));
-        let derived_cost = derived.map(|(d, _)| d.value);
-        let derived_unit = derived.map(|(d, _)| d.per);
-        let cost_source = derived.map(|(_, source)| source);
         Some(ResolvedEdge {
             inner_ty,
             source_mem,
@@ -2060,65 +2151,13 @@ impl<'a> TypeChecker<'a> {
             source_device,
             target_device,
             path,
+            peer,
             graph_cost,
             moved_bytes,
             derived_cost,
             derived_unit,
             cost_source,
         })
-    }
-
-    /// The predicted cost of moving `bytes` from `source` to `target` over `path`, and where the
-    /// cost comes from. It is emitted on `vx.transfer` and in the diagnostics record.
-    ///
-    /// Exactly one source applies per edge (E6013): `: shared`, a bandwidth declared on the *link*
-    /// (`transfer A -> B : 64 GB/s`), or the roofline derived from the bandwidths of the memories.
-    /// The link comes first because it exists precisely where the containment walk cannot help --
-    /// a host<->device hop whose endpoints do not nest.
-    ///
-    /// Same-space transfers do not read a self-edge: a same-device copy is local, and a
-    /// cross-device transfer stages through another space until peer links exist.
-    fn edge_cost(
-        &self,
-        source: &MemorySpace,
-        target: &MemorySpace,
-        path: &[MemorySpace],
-        bytes: u64,
-    ) -> Option<(crate::hir::memory::DerivedCost, crate::report::CostSource)> {
-        use crate::hir::memory::{hop_cost, DerivedCost, MemoryHierarchy};
-        use crate::report::CostSource;
-        use crate::syntax::RatePer;
-        if source == target {
-            return None;
-        }
-        let graph = self.transfer_cost_graph;
-        let (mut cost, latency, cost_source) = if graph.is_shared_edge(source, target) {
-            let no_copy = DerivedCost {
-                value: 0,
-                per: RatePer::Second,
-            };
-            let latency = graph.shared_edge_latency_ps(source, target);
-            (no_copy, latency, CostSource::Shared)
-        } else if let Some((bw, latency)) = graph.link_rate_with_latency(source, target) {
-            let value = hop_cost(bytes, bw)?;
-            let rate = DerivedCost { value, per: bw.per };
-            (rate, latency, CostSource::LinkRate)
-        } else {
-            let derived = MemoryHierarchy::build(self.env.memories.values().copied())
-                .derived_transfer_cost(source, target, bytes)?;
-            // A memory with no edge of its own uses the edge of a memory around it. So the latency
-            // is that of the edge on the path, not of `source -> target`.
-            let latency = match path {
-                [from, to] => graph.derived_edge_latency_ps(from, to),
-                _ => 0,
-            };
-            (derived, latency, CostSource::Containment)
-        };
-        // A latency is a time. It is never added to a number of cycles (E6047).
-        if cost.per == RatePer::Second {
-            cost.value = cost.value.checked_add(latency)?;
-        }
-        Some((cost, cost_source))
     }
 
     /// The tile shape a type declares, when every extent is a literal. `None` for anything
@@ -2447,9 +2486,10 @@ impl<'a> TypeChecker<'a> {
         // (leaving it to the endpoints' bandwidths), its routing weight is 1 — and
         // reporting that 1 here would put a number nobody wrote into the record a
         // measurement campaign harvests.
-        let declared_cost = self
-            .transfer_cost_graph
-            .declared_edge_cost(&source_mem, &target_mem);
+        let declared_cost = match &edge.peer {
+            Some(peer) => peer.cost.declared(),
+            None => (self.transfer_cost_graph).declared_edge_cost(&source_mem, &target_mem),
+        };
         // Derived traffic (#353). The builtin copy reads the whole tile
         // from the source space and writes it into the target: one pass, no
         // amplification, exact by construction. A hop whose body a user
@@ -2607,9 +2647,10 @@ impl<'a> TypeChecker<'a> {
         // declared relaxed transfer gets the per-buffer E6004 at the use site, not only the
         // blunt declaration-time W1027. A relaxed hop anywhere in a staged multi-hop
         // route taints that hop, since each single hop re-enters this check.
-        let hop_relaxed = self
-            .transfer_cost_graph
-            .is_relaxed_edge(&source_mem, &target_mem);
+        let hop_relaxed = match &edge.peer {
+            Some(peer) => !peer.sync,
+            None => (self.transfer_cost_graph).is_relaxed_edge(&source_mem, &target_mem),
+        };
         self.run_seam_hop(
             &source_mem,
             &target_mem,
@@ -2716,7 +2757,8 @@ impl<'a> TypeChecker<'a> {
         // A single hop is the unit everything below is stated for: which lowering runs on it,
         // what it costs, and the obligation crossing it.
         let single_hop = edge.path.len() == 2;
-        if single_hop {
+        // A lowering runs on one device, so a link between two devices has none (E6015).
+        if single_hop && edge.peer.is_none() {
             self.select_transfer_lowering(t, &edge);
         }
         // Record the bandwidth-derived roofline cost when the hierarchy provides one; otherwise
@@ -2858,7 +2900,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let name = id.name.to_string();
-        if !self.is_device_topology(&spawn.top) || self.lookup(&name).is_some() {
+        if !self.is_device_topology(&spawn.top) || self.has_a_variable_named(&name) {
             return None;
         }
         let declares =

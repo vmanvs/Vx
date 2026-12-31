@@ -265,32 +265,6 @@ impl TypeChecker<'_> {
                     crate::hir::memory::MemoryHierarchy::build(self.env.memories.values().copied());
                 for edge in &decl.descriptor.transfers {
                     if edge.cost == crate::arch::EdgeCost::Derived {
-                        if edge.latency_ps.is_none() {
-                            continue;
-                        }
-                        // A latency is a time, so it needs a cost in time to add to.
-                        let derived = hierarchy.derived_transfer_cost(&edge.from, &edge.to, 1);
-                        let problem = match derived.map(|d| d.per) {
-                            Some(crate::syntax::RatePer::Second) => continue,
-                            Some(crate::syntax::RatePer::Cycle) => {
-                                "the `bandwidth:` of its memories gives a cost in cycles, not in \
-                                 time. Use `B/s` for one of the memories"
-                            }
-                            None => {
-                                "the `bandwidth:` of its memories gives no cost to add it to. \
-                                 Give the edge a bandwidth, such as `: 64 GB/s`"
-                            }
-                        };
-                        self.errors.error_with_code(
-                            crate::diagnostic::DiagnosticCode::E6047,
-                            format!(
-                                "topology '{name}': transfer Memory::{} -> Memory::{} declares a \
-                                 `latency:`, but {problem}, or remove `latency:`.",
-                                edge.from.name(),
-                                edge.to.name()
-                            ),
-                            None,
-                        );
                         continue;
                     }
                     if hierarchy
@@ -424,7 +398,7 @@ impl TypeChecker<'_> {
                             d.descriptor
                                 .transfers
                                 .iter()
-                                .any(|e| e.from == t.from && e.to == t.to),
+                                .any(|e| !e.peer && e.from == t.from && e.to == t.to),
                         )
                     }
                     _ if self
@@ -464,6 +438,21 @@ impl TypeChecker<'_> {
                     t.from.name(),
                     t.to.name()
                 )),
+                TopologyStanding::Declared
+                    if !edge_declared
+                        && t.from == t.to
+                        && (self.transfer_cost_graph)
+                            .has_peer_edge(&t.topology.kind(), &t.from) =>
+                {
+                    Some(format!(
+                        "{header}: the edge {} -> {} of topology '{}' is a `peer` link between \
+                         two devices. A lowering runs on one device, so a `peer` link cannot have \
+                         one -- remove this `impl`",
+                        t.from.name(),
+                        t.to.name(),
+                        t.topology.display_name()
+                    ))
+                }
                 TopologyStanding::Declared if !edge_declared => Some(format!(
                     "{header}: topology '{}' does not declare the edge {} -> {}, so there is no \
                      movement for this lowering to implement -- declare the edge in the \

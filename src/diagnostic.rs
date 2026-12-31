@@ -954,12 +954,6 @@ pub enum DiagnosticCode {
     /// a clause at the declaration, because no call can change its sides. Add a `transfer` edge
     /// to the topology, or remove the clause.
     E6046,
-    /// A `transfer` edge declares a `latency:`, and the compiler has no time to add it to. The edge
-    /// declares no cost, so its cost comes from the `bandwidth:` of the memories. Either they give
-    /// no cost, or each of them is in `B/cyc`, which gives a number of cycles. Give the edge a
-    /// bandwidth such as `: 64 GB/s`, change the `bandwidth:` of the memories, or remove
-    /// `latency:`.
-    E6047,
 
     // --- Tensor/Math Errors (E7xxx) ---
     /// Matmul dimension mismatch
@@ -1068,6 +1062,10 @@ pub enum DiagnosticCode {
     /// the function. So the clause tells it that the call changes the tensor, and another task
     /// may then use the tensor only in atomic operations.
     E8021,
+    /// An `old(..)` that the prover cannot read. `old(p)` is the parameter `p` as it was where
+    /// the function starts, so only an `ensures` can use it. It takes the name of one parameter,
+    /// and the prover reads it only as an integer, such as `old(c).n` for a field `n : i32`.
+    E8022,
     /// A branch, a division, a shift amount or an index depends on a secret value. The time of
     /// each of these can depend on the value, so the time can show the secret. A value is secret
     /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.
