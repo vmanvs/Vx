@@ -17,7 +17,7 @@ Topology Gpu {
 }
 
 // CHECK: E6015
-// CHECK-SAME: the edge HBM -> HBM of topology 'Gpu' is a `peer` link between two devices
+// CHECK: the edge HBM -> HBM of topology 'Gpu' is a `peer` link between two devices
 impl Transfer<Memory::HBM, Memory::HBM> for Topology::Gpu {
   fn copy(src : &Tensor<f32, [4]>, dst : &mut Tensor<f32, [4]>) -> void {
     dst[0] = src[0];
