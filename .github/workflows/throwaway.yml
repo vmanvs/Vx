@@ -1,4 +1,4 @@
-name: Throwaway check of peer links
+name: Throwaway check of moved receivers
 
 on:
   push:
@@ -8,13 +8,13 @@ env:
   VX_VERSION_WITH_COMMIT: 1
   RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
   LLVM_KEY: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
-  FIXTURES: >-
-    tests/frontend/pass/transfer_over_a_peer_link.vx
-    tests/frontend/fail/transfer_over_a_peer_link_from_an_unnamed_device.vx
-    tests/frontend/fail/transfer_over_a_relaxed_peer_link.vx
-    tests/middle_end/fail/transfer_impl_on_a_peer_link.vx
-    tests/optimizations/pass/a_peer_link_needs_no_host.vx
-    tests/frontend/fail/transfer_between_devices_with_no_path.vx
+  FAIL: >-
+    tests/frontend/fail/a_method_that_takes_self_by_value_called_on_a_dereferenced_value.vx
+    tests/frontend/fail/a_method_that_takes_self_by_value_called_on_a_branch.vx
+  PASS: >-
+    tests/backend/pass/a_method_called_on_a_dereferenced_value.vx
+    tests/backend/pass/a_method_that_takes_self_by_value_called_on_a_branch.vx
+    tests/backend/pass/a_method_that_borrows_self_called_on_a_branch.vx
 
 jobs:
   text:
@@ -26,46 +26,76 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: |
-          pipx install mdformat
-          mdformat --check docs/ README.md
 
-  harness:
+  check:
     runs-on: ubuntu-26.04
-    timeout-minutes: 50
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        change: [none, revert, no-dereference, no-index, no-unsafe, no-if, no-match, always-moves, no-reference-guard]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ env.LLVM_KEY }}
+      - name: Change the compiler
+        if: matrix.change != 'none'
+        run: |
+          cat > "$RUNNER_TEMP/change.py" <<'S'
+          import sys
+          p = 'src/hir/check/calls.rs'
+          s = open(p).read()
+          def sub(a, b):
+              global s
+              assert s.count(a) == 1, (a, s.count(a))
+              s = s.replace(a, b)
+          call = '&& self.method_takes_self_by_value(obj, _method)'
+          body = 'let ty = self.operand_type_without_diagnostics(receiver);\n        if matches!(ty, Type::Borrow { .. } | Type::Pointer(..)) {\n            return false;'
+          kind = {'no-dereference': ('Expr::Dereference(_)\n                            | Expr::IndexAccess(_)', 'Expr::IndexAccess(_)'),
+                  'no-index': ('\n                            | Expr::IndexAccess(_)\n                            | Expr::UnsafeBlock(_)', '\n                            | Expr::UnsafeBlock(_)'),
+                  'no-unsafe': ('\n                            | Expr::UnsafeBlock(_)\n                            | Expr::If(_)', '\n                            | Expr::If(_)'),
+                  'no-if': ('\n                            | Expr::If(_)\n                            | Expr::Match(_)', '\n                            | Expr::Match(_)'),
+                  'no-match': ('\n                            | Expr::If(_)\n                            | Expr::Match(_)', '\n                            | Expr::If(_)'),
+                  'revert': (call, '&& false && self.method_takes_self_by_value(obj, _method)'),
+                  'always-moves': (call, '&& (true || self.method_takes_self_by_value(obj, _method))'),
+                  'no-reference-guard': (body, body.replace('if matches!', 'if false && matches!'))}
+          sub(*kind[sys.argv[1]])
+          open(p, 'w').write(s)
+          S
+          python3 "$RUNNER_TEMP/change.py" ${{ matrix.change }}
+          git diff
       - name: Build
         run: |
           cargo build --release --workspace
           scripts/build_solver_library.sh target/release/vxc
+      - name: What the compiler says
+        run: |
+          export PATH="$PWD/target/release:$PATH" VX_NO_AST_FALLBACK=1
+          for f in $FAIL; do
+            vxc $f > "$RUNNER_TEMP/out" 2>&1 < /dev/null || true
+            echo "== $f"; grep -a '^Error\|emitted' "$RUNNER_TEMP/out" || true
+            grep -o 'CHECK: Error.*vx:[0-9]*:[0-9]*:' $f | grep -o '\[E.*\]\|[0-9]*:[0-9]*:$' | paste - - | while read code at; do
+              if grep -aqF "Error$code at $f:$at" "$RUNNER_TEMP/out"; then echo "REPORTED $code $at"; else echo "MISSING  $code $at"; fi
+            done
+          done
       - name: Each RUN line
         run: |
           cat > "$RUNNER_TEMP/lines.sh" <<'S'
           bad=0
           for f in "$@"; do
             while IFS= read -r cmd; do
-              if out=$(timeout 120 bash -c "${cmd//%s/$f}" < /dev/null 2>&1); then echo "PASS $f"; else echo "FAIL $f: $cmd"; echo "$out" | head -40; bad=1; fi
+              if out=$(timeout 120 bash -o pipefail -c "${cmd//%s/$f}" < /dev/null 2>&1); then echo "PASS $f: $cmd"; else echo "FAIL $f: $cmd"; echo "$out" | head -30; bad=1; fi
             done < <(sed -n 's|^// RUN: ||p' "$f")
           done
           exit $bad
           S
-          export PATH="$PWD/target/release:$PATH"
-          bash "$RUNNER_TEMP/lines.sh" $FIXTURES tests/frontend/pass/transfer_between_devices_of_a_topology.vx \
-            tests/optimizations/pass/a_copy_in_the_same_gpu_memory_is_a_device_copy.vx \
-            tests/middle_end/pass/a_transfer_names_the_memory_of_its_source.vx
+          export PATH="$PWD/target/release:$PATH" VX_NO_AST_FALLBACK=1
+          bash "$RUNNER_TEMP/lines.sh" $FAIL $PASS $(ls tests/*/*/a_method_that_takes_self_*.vx tests/*/*/moving_a_value_out_*.vx) || [ "${{ matrix.change }}" != none ]
       - name: vx-format
-        if: ${{ !cancelled() }}
-        run: ./target/release/vx-format --check $FIXTURES
-      - name: Documentation examples
-        if: ${{ !cancelled() }}
-        run: python3 scripts/tools/check_doc_examples.py
+        if: ${{ !cancelled() && matrix.change == 'none' }}
+        run: ./target/release/vx-format --check $FAIL $PASS
       - name: Fixture tests
-        if: ${{ !cancelled() }}
-        run: cargo test --release --test integration_test --no-fail-fast -- test_frontend_pass test_frontend_fail test_middle_end test_optimizations memory_algebra_fleet
-
+        if: ${{ !cancelled() && matrix.change == 'none' }}
+        run: cargo test --release --test integration_test --no-fail-fast -- test_frontend_pass test_frontend_fail test_backend

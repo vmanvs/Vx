@@ -359,17 +359,19 @@ uses SHA-512 from `vx_pqc`.
   Poly1305 key and keystream block in `aead.vx`, and the BLAKE2 state, buffer, root digest, and
   XOF output buffer in `blake2b.vx` and `blake2s.vx`.
   Limits of `core::reset`: it wipes only the heap buffers. Copies in stack slots and registers stay,
-  and a panic runs no `Drop`. `Hmac` wipes its key block in `Drop`, `HkdfReader` drops its `Hmac`
-  and `SecretBytes`, and `pbkdf2.vx` and `scrypt.vx` wipe their temporary plain buffers and ROMix
-  buffers before return. `Blake2b`, `Blake2s`, `Blake2Xb`, and `Blake2Xs` wipe their state words
-  and buffers in `finish` and in `Drop`. `Ed25519PrivateKey` wipes its seed and prefix and `Scalar`
-  wipes its bytes in `Drop`, and IR tests check these wipes and the temporary buffers of signing.
-  The `Drop` of a `Sha512` state of `vx_pqc` wipes the seed, the prefix and the nonce digest, and
-  its `compress` wipes its schedule. The `Point` and `Fe` copies on the stack are not wiped.
+  and a panic runs no `Drop`. `Hmac::new` wipes the key block after it hashes the two padded keys,
+  and the `Drop` of each SHA-2 state in `Hmac` wipes that state. An IR test checks both.
+  `HkdfReader` drops its `Hmac` and `SecretBytes`, and `pbkdf2.vx` and `scrypt.vx` wipe their
+  temporary plain buffers and ROMix buffers before return. `Blake2b`, `Blake2s`, `Blake2Xb`, and
+  `Blake2Xs` wipe their state words and buffers in `finish` and in `Drop`. `Ed25519PrivateKey` wipes
+  its seed and prefix and `Scalar` wipes its bytes in `Drop`, and IR tests check these wipes and the
+  temporary buffers of signing. The `Drop` of a `Sha512` state of `vx_pqc` wipes the seed, the
+  prefix and the nonce digest, and its `compress` wipes its schedule. The `Point` and `Fe` copies on
+  the stack are not wiped.
 - **Ed25519 constant time.** Signing multiplies the base point with signed 4-bit digits and picks
   each table entry with a `Choice` over all 8 entries. An IR test checks that this path calls no
   `declassify`. Another test counts the `declassify` calls in each Ed25519 module, so a new
-  one fails it. Verification uses public data only, and its time depends on the public scalars. `vx_pqc::sha2` states hold key-derived bytes and do not yet support wiping.
+  one fails it. Verification uses public data only, and its time depends on the public scalars.
 
 ## Sources and licenses
 
@@ -379,7 +381,6 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | --- | --- | --- | --- |
 | RFC 8439, *ChaCha20 and Poly1305 for IETF Protocols* | June 2018 | IETF Trust | Specification and test vectors (sections 2.1 to 2.8 and Appendix A) |
 | `draft-irtf-cfrg-xchacha-03` | March 2020 | IETF Trust | HChaCha20, XChaCha20, and XChaCha20-Poly1305 specification and test vectors (sections 2.2, 2.3, Appendix A.2.2, and Appendix A.3.1) |
-| `golang.org/x/crypto` | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `chacha20`, `internal/poly1305`, and `chacha20poly1305` |
 | `C2SP/wycheproof` | `cb2308fa39a7` | Apache-2.0 | Test vectors in `chacha20_poly1305_test.json` (325 cases), `xchacha20_poly1305_test.json` (315 cases), and `ed25519_test.json` (210 cases) |
 | RFC 2104, *HMAC: Keyed-Hashing for Message Authentication* | February 1997 | IETF Trust | HMAC specification (section 2) |
 | FIPS 198-1, *The Keyed-Hash Message Authentication Code (HMAC)* | July 2008 | Public domain (NIST) | HMAC steps (section 4) |
@@ -409,13 +410,14 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 
 | Module | Vectors and checks | Test |
 | --- | --- | --- |
-| `chacha20.vx` | RFC 8439 (2.1.1, 2.2.1, 2.3.2, 2.4.2, A.1, A.2), `draft-irtf-cfrg-xchacha-03` (2.2.1, A.2.2), `golang.org/x/crypto/chacha20` (82 vectors plus overlap, unaligned, step, counter, and overflow tests) | `vx_crypto_chacha20.vx` |
+| `chacha20.vx` | RFC 8439 (2.1.1, 2.2.1, 2.3.2, 2.4.2, A.1, A.2), `draft-irtf-cfrg-xchacha-03` (2.2.1, A.2.2), 66 vectors of this project (50 ChaCha20 and 16 XChaCha20, outputs from OpenSSL), each run in place, at byte offsets 0 to 7, and in pieces, plus the last block before the counter overflows and the `set_counter` rules | `vx_crypto_chacha20.vx` |
 | `chacha20.vx` | LLVM IR check that `ChaCha20::drop` wipes `key` and `buf` (for both `new` and `new_x`) and `ChaCha20::new_x` drops its temporary `SecretBytes` subkey | `vx_crypto_chacha20_wipes_its_state.vx` |
-| `poly1305.vx` | RFC 8439 (2.5.2, A.3), `golang.org/x/crypto/internal/poly1305` (68 of 72 vectors, skipping the 4 that set a start state, plus split writes and burn-in) | `vx_crypto_poly1305.vx` |
+| `poly1305.vx` | RFC 8439 (2.5.2, A.3), 63 vectors of this project (tags from OpenSSL), each in one call and in parts, and a chain of 10000 tags | `vx_crypto_poly1305.vx` |
 | `poly1305.vx` | LLVM IR check that `Poly1305::drop` wipes `h`, `r`, and `s`, and `Poly1305::finish` wipes `h` | `vx_crypto_poly1305_wipes_its_state.vx` |
-| `aead.vx` | RFC 8439 (2.6.2, 2.8.2, A.4, A.5), `draft-irtf-cfrg-xchacha-03` (A.3.1), `golang.org/x/crypto/chacha20poly1305` (102 vectors, tamper tests, and 512 random round-trips), Wycheproof (325 ChaCha20-Poly1305 and 315 XChaCha20-Poly1305 cases), and 3 OpenSSL-verified Poly1305 reduction boundary vectors | `vx_crypto_aead.vx` |
+| `aead.vx` | RFC 8439 (2.6.2, 2.8.2, A.4, A.5), `draft-irtf-cfrg-xchacha-03` (A.3.1), 72 vectors of this project (48 ChaCha20-Poly1305 and 24 XChaCha20-Poly1305, outputs from OpenSSL) with tamper tests, 512 random round trips, Wycheproof (325 ChaCha20-Poly1305 and 315 XChaCha20-Poly1305 cases), and 3 OpenSSL-verified Poly1305 reduction boundary vectors | `vx_crypto_aead.vx` |
 | `aead.vx` | LLVM IR check that `poly1305_key_from_cipher` calls `ChaCha20::keystream_block` and drops the block 0 `SecretBytes` with no `declassify` in its body, `ChaCha20::keystream_block` calls no `declassify`, `xor_key_stream`, `xor_in_place`, `xor_byte_public`, or `xor_word_public` in its body, `seal_with_cipher` and `open_with_cipher` drop the Poly1305 key and tag `SecretBytes` on every exit path, and `seal`, `open`, `xseal`, and `xopen` drop `ChaCha20` | `vx_crypto_aead_wipes_the_poly1305_key.vx` |
 | `hmac.vx` | RFC 4231 (4.2 to 4.8: 28 vectors), `golang/go` `crypto/hmac` (20 SHA-2 vectors and `TestEqual`), Wycheproof (174 HMAC-SHA-256 and 174 HMAC-SHA-512 cases), and 96 extra boundary vectors | `vx_crypto_hmac.vx` |
+| `hmac.vx` | LLVM IR check that `Hmac::new` wipes the key block after it hashes the two padded keys, `Hmac::reset` and `Hmac::finish` drop the SHA-2 state that they replace or clone, and the drop of an `Hmac` drops its three SHA-2 states | `vx_crypto_hmac_wipes_its_key_block_and_hash_states.vx` |
 | `hkdf.vx` | RFC 5869 (A.1 to A.3: 3 vectors), `golang.org/x/crypto/hkdf` (4 SHA-256 vectors, multi-read, and 255-block limit), Wycheproof (86 HKDF-SHA-256 and 83 HKDF-SHA-512 cases), and 28 extra vectors | `vx_crypto_hkdf.vx` |
 | `pbkdf2.vx`, `scrypt.vx` | RFC 7914 (sections 8 to 12, including `N = 2^20, r = 8`), `golang.org/x/crypto` (5 PBKDF2, 7 scrypt `good`, and 7 scrypt `bad` vectors), Wycheproof (60 PBKDF2-HMAC-SHA-256 and 58 PBKDF2-HMAC-SHA-512 cases), and 119 extra key and parameter vectors | `vx_crypto_scrypt.vx` |
 | `blake2b.vx`, `blake2s.vx` | RFC 7693 (Appendices A, B, and E), every BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs vector of the BLAKE2 reference KAT files (512 of each, keyed and unkeyed), `golang.org/x/crypto` (`hashes`, `hashes128`, `hashes2X`, the unknown-length XOF vectors, and `TestSelfTest`), 132 extra vectors from Python's `hashlib`, and 4 long BLAKE2X vectors past 256 pieces; each message in one call, in pieces, and through `update_secret` | `vx_crypto_blake2.vx` |
@@ -475,9 +477,9 @@ for name in field25519 scalar25519 edwards25519 ed25519; do
 done
 ```
 
-The Ed25519 IR tests and the stop test build their program or its IR once, into the scratch path
-`%t`, and then check it once for each prefix. Run their `// RUN:` lines with `%s` set to the test
-file and `%t` set to a scratch path, as the test suite does.
+The Ed25519 IR tests, the HMAC IR test and the stop test build their program or its IR once, into
+the scratch path `%t`, and then check it once for each prefix. Run their `// RUN:` lines with `%s`
+set to the test file and `%t` set to a scratch path, as the test suite does.
 
 Run the four LLVM IR wipe tests from the repository root with `mlir-translate` and `FileCheck`
 from the LLVM `bin` folder on `PATH` (for example after `source config.local`):
@@ -527,9 +529,9 @@ done
 To regenerate the vector files from local upstream checkouts without network access:
 
 ```bash
-python3 -I packages/vx_crypto/tests/vectors/chacha20.py /path/to/go-crypto > packages/vx_crypto/tests/vectors/chacha20.txt
-python3 -I packages/vx_crypto/tests/vectors/poly1305.py /path/to/go-crypto > packages/vx_crypto/tests/vectors/poly1305.txt
-python3 -I packages/vx_crypto/tests/vectors/aead.py /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/aead.txt
+python3 -I packages/vx_crypto/tests/vectors/chacha20.py > packages/vx_crypto/tests/vectors/chacha20.txt
+python3 -I packages/vx_crypto/tests/vectors/poly1305.py > packages/vx_crypto/tests/vectors/poly1305.txt
+python3 -I packages/vx_crypto/tests/vectors/aead.py /path/to/wycheproof > packages/vx_crypto/tests/vectors/aead.txt
 python3 -I packages/vx_crypto/tests/vectors/hmac.py /path/to/rfc4231.txt /path/to/go-std /path/to/wycheproof > packages/vx_crypto/tests/vectors/hmac.txt
 python3 -I packages/vx_crypto/tests/vectors/hkdf.py /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/hkdf.txt
 python3 -I packages/vx_crypto/tests/vectors/scrypt.py /path/to/rfc7914.txt /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/scrypt.txt
@@ -541,3 +543,6 @@ python3 -I packages/vx_crypto/tests/vectors/scalar25519.py > packages/vx_crypto/
 python3 -I packages/vx_crypto/tests/vectors/edwards25519.py > packages/vx_crypto/tests/vectors/edwards25519.txt
 python3 -I packages/vx_crypto/tests/vectors/ed25519.py --upstream /path/to/upstream --check-openssl > packages/vx_crypto/tests/vectors/ed25519.txt
 ```
+
+`chacha20.py`, `poly1305.py` and `aead.py` need the Python package `cryptography`, which computes
+the outputs of the vectors of this project with OpenSSL.
