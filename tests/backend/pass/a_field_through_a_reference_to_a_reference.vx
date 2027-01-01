@@ -103,21 +103,21 @@ fn writes() -> void {
   let seen = r.x;
   println!("write {} {}", seen, a.x);
 
-  let mut r : &mut Pair = &mut a;
-  (*id_mut(&mut r)).x += 1;
-  let seen = r.x;
-  println!("add {} {}", seen, a.x);
+  let mut r2 : &mut Pair = &mut a;
+  (*id_mut(&mut r2)).x += 1;
+  let seen2 = r2.x;
+  println!("add {} {}", seen2, a.x);
 
-  let mut r : &mut Pair = &mut a;
-  set(&mut (*id_mut(&mut r)).x, 8);
-  let seen = r.x;
-  println!("write through a borrow {} {}", seen, a.x);
+  let mut r3 : &mut Pair = &mut a;
+  set(&mut (*id_mut(&mut r3)).x, 8);
+  let seen3 = r3.x;
+  println!("write through a borrow {} {}", seen3, a.x);
 
-  let mut r : &mut Pair = &mut a;
-  let p = &mut r;
+  let mut r4 : &mut Pair = &mut a;
+  let p = &mut r4;
   (*p).x = 9;
-  let seen = r.x;
-  println!("write through a local {} {}", seen, a.x);
+  let seen4 = r4.x;
+  println!("write through a local {} {}", seen4, a.x);
 
   let mut v = Vec<&mut Pair>::new();
   v.push(&mut a);

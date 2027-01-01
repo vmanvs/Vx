@@ -3123,6 +3123,16 @@ fn lower_failing_tasks_block<'c>(
     Ok((value, ty, after))
 }
 
+/// The type of a variable, a field, an element or a dereference. `None` for other expressions.
+pub(crate) fn type_of_place(gen: &MeliorGenerator, place: &Expr) -> Option<syntax::Type> {
+    match place {
+        Expr::Identifier(id) => ast_type_of_local(gen, gen.local_of(id)).cloned(),
+        Expr::MemberAccess(_) | Expr::IndexAccess(_) => gen.infer_ast_type(place),
+        Expr::Dereference(d) => d.ty.clone().or_else(|| gen.infer_ast_type(place)),
+        _ => None,
+    }
+}
+
 impl<'c> LowerToMelior<'c> for MemberAccessExpr {
     type Output = Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError>;
     fn lower(
@@ -3140,14 +3150,8 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
         // reference would give its own stack slot, and a field that holds a reference would give
         // its own address in the struct. So the value of the reference is lowered instead.
         let prev_lvalue = gen.is_lvalue_context;
-        let type_of_base = match &**base {
-            Expr::Identifier(id) => ast_type_of_local(gen, gen.local_of(id)).cloned(),
-            Expr::MemberAccess(_) | Expr::IndexAccess(_) => gen.infer_ast_type(base),
-            Expr::Dereference(d) => d.ty.clone().or_else(|| gen.infer_ast_type(base)),
-            _ => None,
-        };
         let base_is_a_reference = matches!(
-            type_of_base,
+            type_of_place(gen, base),
             Some(syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..))
         );
         if base_is_a_reference {

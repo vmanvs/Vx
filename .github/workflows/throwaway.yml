@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        change: [none, no-field-address, no-flat-guard, no-legacy-dereference, no-legacy-index]
+        change: [none, no-field-address, no-flat-guard, no-legacy-dereference, no-legacy-index, no-legacy-write]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
@@ -50,7 +50,7 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/change.py" <<'S'
           import sys
-          F, L = 'src/hir/flatten.rs', 'src/codegen/lower/expr.rs'
+          F, L, W = 'src/hir/flatten.rs', 'src/codegen/lower/expr.rs', 'src/codegen/lower/stmt.rs'
           def sub(p, a, b):
               s = open(p).read()
               assert s.count(a) == 1, (a, s.count(a))
@@ -64,9 +64,12 @@ jobs:
               a = 'so the code below loads it.\n            if !matches!('
               sub(F, a, a.replace('if !matches!', 'if true || !matches!'))
           elif c == 'no-legacy-dereference':
-              sub(L, 'Expr::Dereference(d) => d.ty.clone().or_else(|| gen.infer_ast_type(base)),', '')
+              sub(L, 'Expr::Dereference(d) => d.ty.clone().or_else(|| gen.infer_ast_type(place)),', '')
           elif c == 'no-legacy-index':
-              sub(L, 'Expr::MemberAccess(_) | Expr::IndexAccess(_) => gen.infer_ast_type(base),', 'Expr::MemberAccess(_) => gen.infer_ast_type(base),')
+              sub(L, 'Expr::MemberAccess(_) | Expr::IndexAccess(_) => gen.infer_ast_type(place),', 'Expr::MemberAccess(_) => gen.infer_ast_type(place),')
+          elif c == 'no-legacy-write':
+              a = '(_, Some(T::Pointer(inner, _, _) | T::Ref(inner, _) | T::Borrow { inner, .. })) => {'
+              sub(W, a, a.replace('(_, Some', '(Expr::MemberAccess(_), Some'))
           else:
               raise SystemExit(c)
           S
@@ -74,7 +77,7 @@ jobs:
           git diff
       - name: Build
         run: cargo build --release --workspace
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vxc-${{ matrix.change }}
           path: target/release/vxc

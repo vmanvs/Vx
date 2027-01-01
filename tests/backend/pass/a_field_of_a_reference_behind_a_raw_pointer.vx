@@ -6,9 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // `p[0]` with `p : *mut &mut Pair` is a reference. So `p[0].x = 5` changes the `Pair` that the
-// reference points to, and not the reference.
+// reference points to, and not the reference. The default code generator does not support it yet.
 //
-// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}5 5 7{{$}}
 

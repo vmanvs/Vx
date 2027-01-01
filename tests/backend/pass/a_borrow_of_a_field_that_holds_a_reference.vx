@@ -61,6 +61,17 @@ fn apply(f : &fn(i64) -> i64, n : i64) -> i64 {
   return (*f)(n);
 }
 
+fn x_in(m : &Mutex<&Pair>) -> i64 {
+  let mut g = m.lock();
+  return (*g.get()).x;
+}
+
+fn put(m : &Mutex<&Vec<i64>>, value : &Vec<i64>) -> void {
+  let mut g = m.lock();
+  *g.get() = value;
+  return;
+}
+
 fn main() -> i32 {
   let mut a = Pair { x : 42, y : 7 };
   let b = Pair { x : 1, y : 2 };
@@ -72,12 +83,12 @@ fn main() -> i32 {
   let p = PairSlot { v : &a };
   println!("no type parameter {}", (*place_of_pair(&p)).x);
 
-  let n = 11;
+  let n = 11i64;
   let number = Slot<&i64> { v : &n };
   println!("reference to a number {}", **place(&number));
 
   let op = Slot<fn(i64) -> i64> { v : double };
-  println!("function {}", apply(&op.v, 21));
+  println!("function {}", apply(place(&op), 21));
 
   let mut changed = Slot<&Pair> { v : &a };
   set(&mut changed.v, &b);
@@ -89,20 +100,14 @@ fn main() -> i32 {
 
   a.x = 42;
   let m = Mutex<&Pair>::new(&a);
-  {
-    let g = m.lock();
-    println!("mutex of a struct {}", (*g.get()).x);
-  }
+  println!("mutex of a struct {}", x_in(&m));
 
   let mut first = Vec<i64>::new();
   first.push(10);
   let mut second = Vec<i64>::new();
   second.push(20);
   let cell = Mutex<&Vec<i64>>::new(&first);
-  {
-    let mut g = cell.lock();
-    *g.get() = &second;
-  }
+  put(&cell, &second);
   println!("mutex of a vec {}, old vec {}", cell.into_inner()[0], first[0]);
   return 0;
 }
