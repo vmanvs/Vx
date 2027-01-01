@@ -1,0 +1,799 @@
+diff --git a/src/hir/check/calls.rs b/src/hir/check/calls.rs
+index 534be2f61..efc698b97 100644
+--- a/src/hir/check/calls.rs
++++ b/src/hir/check/calls.rs
+@@ -5155,6 +5155,27 @@ impl<'a> TypeChecker<'a> {
+         )
+     }
+ 
++    /// Whether `method`, called on `receiver`, takes `self` by value, so that the call moves the
++    /// receiver. A receiver that is a reference or a raw pointer stays in place: the call takes
++    /// what it points at, which `check_receiver_taken_through` checks.
++    pub(crate) fn method_takes_self_by_value(
++        &mut self,
++        receiver: &Expr,
++        method: &crate::symbol::Symbol,
++    ) -> bool {
++        let ty = self.operand_type_without_diagnostics(receiver);
++        if matches!(ty, Type::Borrow { .. } | Type::Pointer(..)) {
++            return false;
++        }
++        let prev = std::mem::replace(&mut self.speculating, true);
++        let found = self.resolve_method_in_impls(&ty, method, &mut HashMap::new());
++        self.speculating = prev;
++        found
++            .as_ref()
++            .and_then(|(m, _)| m.params.first())
++            .is_some_and(|(_, t)| !matches!(t, Type::Borrow { .. } | Type::Pointer(..)))
++    }
++
+     fn check_receiver_taken_through(&mut self, base_ty: &Type, method: &str, span: &Span) {
+         let (layers, inner) = peel_receiver_refs(base_ty);
+         match layers.last() {
+@@ -5229,6 +5250,18 @@ impl<'a> TypeChecker<'a> {
+                     .unwrap_or_default();
+                 let operands = !arg_names.is_empty()
+                     && self.start_the_operands(arg_names.iter().flatten().cloned().collect());
++                // `(*p).take()`, where `take` takes `self` by value, moves the value out of `*p`,
++                // as `take(*p)` does. A variable or a field is moved after the method is found.
++                if matches!(
++                    &**obj,
++                    Expr::Dereference(_)
++                        | Expr::IndexAccess(_)
++                        | Expr::UnsafeBlock(_)
++                        | Expr::If(_)
++                        | Expr::Match(_)
++                ) {
++                    self.receiver_of = Some(_method.clone());
++                }
+                 let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
+                 self.allow_cross_topology = prev_allow;
+                 self.warn_wait_in_drop(&base_ty, _method, &method_span);
+diff --git a/src/hir/check/control.rs b/src/hir/check/control.rs
+index c4c93a702..5b8d4df80 100644
+--- a/src/hir/check/control.rs
++++ b/src/hir/check/control.rs
+@@ -826,6 +826,7 @@ impl<'a> TypeChecker<'a> {
+ 
+     fn check_one_if(&mut self, expr: &mut Expr, consume: bool) -> Type {
+         let unused = std::mem::replace(&mut self.value_unused, false);
++        let receiver_of = self.receiver_of.take();
+         let overwritten = self.borrow.overwritten_on_branch.take();
+         let if_expr = match expr {
+             Expr::If(e) => e,
+@@ -935,6 +936,7 @@ impl<'a> TypeChecker<'a> {
+                 self.record_loop_kill_holder(holder);
+             }
+             self.value_unused = unused;
++            self.receiver_of = receiver_of.clone();
+             let uncertain = (taken != Some(true)) as u32;
+             self.consteval.uncertain_branch_depth += uncertain;
+             let exit_borrows = self.borrow.loop_exit_borrow_count();
+@@ -987,6 +989,7 @@ impl<'a> TypeChecker<'a> {
+                         self.record_loop_kill_holder(holder);
+                     }
+                     self.value_unused = unused;
++                    self.receiver_of = receiver_of;
+                     let uncertain = (taken != Some(false)) as u32;
+                     self.consteval.uncertain_branch_depth += uncertain;
+                     let exit_borrows = self.borrow.loop_exit_borrow_count();
+@@ -1191,6 +1194,7 @@ impl<'a> TypeChecker<'a> {
+ 
+     pub(crate) fn check_unsafeblock_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
+         let unused = std::mem::replace(&mut self.value_unused, false);
++        let receiver_of = self.receiver_of.take();
+         match expr {
+             Expr::UnsafeBlock(UnsafeBlockExpr {
+                 stmts,
+@@ -1236,6 +1240,7 @@ impl<'a> TypeChecker<'a> {
+                 self.move_the_last_value_into_a_variable(stmts, ret_expr);
+                 self.push_scope();
+                 self.value_unused = unused;
++                self.receiver_of = receiver_of;
+                 // A `return` of the closure, or its written return type, gives the last value of
+                 // its body its type, as the return type of a function does.
+                 self.closure_body_next = closure_body;
+@@ -2038,6 +2043,7 @@ impl<'a> TypeChecker<'a> {
+             return self.check_expr_type_flag(expr, consume);
+         }
+         let unused = std::mem::replace(&mut self.value_unused, false);
++        let receiver_of = self.receiver_of.take();
+         match expr {
+             Expr::Match(MatchExpr {
+                 expr: match_expr,
+@@ -2297,6 +2303,7 @@ impl<'a> TypeChecker<'a> {
+                     let errors_before_arm = self.errors.error_count();
+                     let (arm_ty, never_statement) = if !self.speculating {
+                         self.value_unused = unused;
++                        self.receiver_of = receiver_of.clone();
+                         self.consteval.uncertain_branch_depth += uncertain;
+                         let ty = self.check_expr_block(&mut arm.body, None, consume);
+                         self.consteval.uncertain_branch_depth -= uncertain;
+diff --git a/src/hir/checker_snapshot.rs b/src/hir/checker_snapshot.rs
+index ef410296e..87928a7a2 100644
+--- a/src/hir/checker_snapshot.rs
++++ b/src/hir/checker_snapshot.rs
+@@ -380,6 +380,7 @@ pub(crate) struct CheckerSnapshot {
+     device_spawn: Option<crate::syntax::Span>,
+     indexed_name: Option<crate::symbol::Symbol>,
+     value_unused: bool,
++    receiver_of: Option<crate::symbol::Symbol>,
+     cancel_loops: Vec<Option<Vec<String>>>,
+     extent_homes: HashMap<crate::symbol::Symbol, crate::hir::check::extent_names::ExtentHome>,
+     in_drop: bool,
+@@ -500,6 +501,7 @@ impl<'a> TypeChecker<'a> {
+             device_spawn,
+             indexed_name,
+             value_unused,
++            receiver_of,
+             cancel_loops,
+             extent_homes,
+             in_drop,
+@@ -598,6 +600,7 @@ impl<'a> TypeChecker<'a> {
+             device_spawn: *device_spawn,
+             indexed_name: indexed_name.clone(),
+             value_unused: *value_unused,
++            receiver_of: receiver_of.clone(),
+             cancel_loops: cancel_loops.clone(),
+             extent_homes: extent_homes.clone(),
+             in_drop: *in_drop,
+@@ -686,6 +689,7 @@ impl<'a> TypeChecker<'a> {
+             device_spawn,
+             indexed_name,
+             value_unused,
++            receiver_of,
+             cancel_loops,
+             extent_homes,
+             in_drop,
+@@ -767,6 +771,7 @@ impl<'a> TypeChecker<'a> {
+         self.device_spawn = device_spawn;
+         self.indexed_name = indexed_name;
+         self.value_unused = value_unused;
++        self.receiver_of = receiver_of;
+         self.cancel_loops = cancel_loops;
+         self.extent_homes = extent_homes;
+         self.in_drop = in_drop;
+diff --git a/src/hir/env.rs b/src/hir/env.rs
+index ed0aaabad..ab887460a 100644
+--- a/src/hir/env.rs
++++ b/src/hir/env.rs
+@@ -1087,6 +1087,11 @@ pub struct TypeChecker<'a> {
+     /// statement `match` whose arms yield nothing has no value rather than the function's
+     /// return type. Every expression check takes it back to `false` on entry.
+     pub(crate) value_unused: bool,
++    /// Set just before checking an expression that is the receiver of a method call: the name
++    /// of the method. `if`, `match` and `unsafe` blocks pass it on to the last expression of the
++    /// blocks inside them, which the call moves if the method takes `self` by value. Every
++    /// expression check takes it back to `None` on entry.
++    pub(crate) receiver_of: Option<crate::symbol::Symbol>,
+     /// The `loop`s and `while`s around the code being checked, in this function, task or
+     /// closure, innermost last, for W1035. `None` for a `while` whose body changes its condition
+     /// on every pass. Otherwise the variables that the condition reads: an arm that changes one
+@@ -1337,6 +1342,7 @@ impl<'a> TypeChecker<'a> {
+             device_spawn: None,
+             indexed_name: None,
+             value_unused: false,
++            receiver_of: None,
+             cancel_loops: Vec::new(),
+             extent_homes: HashMap::new(),
+             in_drop: false,
+diff --git a/src/hir/expr.rs b/src/hir/expr.rs
+index f256d0805..59d443cb5 100644
+--- a/src/hir/expr.rs
++++ b/src/hir/expr.rs
+@@ -162,6 +162,7 @@ impl<'a> TypeChecker<'a> {
+         self.name_loop_literals(stmts);
+         self.hoist_spawn_allocations(stmts);
+         let block_unused = std::mem::replace(&mut self.value_unused, false);
++        let receiver_of = self.receiver_of.take();
+         let mut ret_ty = Type::Struct("void".into(), None);
+         let mut terminated = false;
+         let mut terminated_at = None;
+@@ -219,6 +220,7 @@ impl<'a> TypeChecker<'a> {
+                 let consume =
+                     consume && !(self.value_unused && matches!(expr, Expr::Identifier(_)));
+                 self.allow_spawn_statement(expr);
++                self.receiver_of = receiver_of.clone().filter(|_| is_value);
+                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
+                 let ty = self.check_expr_type_flag(expr, consume);
+                 if keeps_last_type && i == last {
+@@ -289,6 +291,7 @@ impl<'a> TypeChecker<'a> {
+             if let Some(t) = returned.filter(|t| closure_body && *t != Type::Unknown) {
+                 self.expected_type = Some(t);
+             }
++            self.receiver_of = receiver_of;
+             let ty = self.check_expr_type_flag(value, consume);
+             if !unused && self.current_assignment_target.collects_borrows() {
+                 let holder = self.current_assignment_target.holder();
+@@ -326,6 +329,14 @@ impl<'a> TypeChecker<'a> {
+         // given. The expression or binding that settles its type is checked instead.
+         let untyped_literal = is_untyped_numeric_literal(expr);
+         let value_unused = std::mem::replace(&mut self.value_unused, false);
++        let receiver_of = self.receiver_of.take();
++        let gives_its_last_value =
++            matches!(expr, Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_));
++        let consume = consume
++            || (!gives_its_last_value
++                && receiver_of
++                    .as_ref()
++                    .is_some_and(|m| self.method_takes_self_by_value(expr, m)));
+         let mut is_enum_variant = false;
+         if let Expr::FunctionCall(fc) = expr {
+             if let Some((enum_name, variant)) = fc.name.rsplit_once("::") {
+@@ -425,6 +436,7 @@ impl<'a> TypeChecker<'a> {
+             }
+             Expr::If(..) => {
+                 self.value_unused = value_unused;
++                self.receiver_of = receiver_of;
+                 let ty = self.check_if_expr(expr, consume);
+                 self.note_a_value_into_its_own_blocks(expr, &ty);
+                 ty
+@@ -506,6 +518,7 @@ impl<'a> TypeChecker<'a> {
+             Expr::Dereference(..) => self.check_dereference_expr(expr, consume),
+             Expr::UnsafeBlock(..) => {
+                 self.value_unused = value_unused;
++                self.receiver_of = receiver_of;
+                 let ty = self.check_unsafeblock_expr(expr, consume);
+                 self.note_a_value_into_its_own_blocks(expr, &ty);
+                 ty
+@@ -526,6 +539,7 @@ impl<'a> TypeChecker<'a> {
+             Expr::Range(..) => self.check_range_expr(expr),
+             Expr::Match(..) => {
+                 self.value_unused = value_unused;
++                self.receiver_of = receiver_of;
+                 let ty = self.check_match_expr(expr, consume);
+                 self.note_a_value_into_its_own_blocks(expr, &ty);
+                 ty
+diff --git a/tests/backend/pass/a_method_called_on_a_dereferenced_value.vx b/tests/backend/pass/a_method_called_on_a_dereferenced_value.vx
+new file mode 100644
+index 000000000..135ca152f
+--- /dev/null
++++ b/tests/backend/pass/a_method_called_on_a_dereferenced_value.vx
+@@ -0,0 +1,86 @@
++//===- a_method_called_on_a_dereferenced_value.vx -*- Vx -*-===//
++//
++// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
++// See LICENSE for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
++// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
++//
++// `(*p).moved()` takes `self` by value. On a `Copy` value it gets a copy, and the value behind
++// `p` does not change. A method that takes `&self` or `&mut self` borrows the value, so the
++// program can call it on `*p` or `v[0]` and still use the value.
++
++import std::vec;
++
++struct Point {
++  x : i64,
++}
++
++impl Copy for Point {}
++
++impl Point {
++  fn moved(self : Point) -> i64 {
++    let mut p = self;
++    p.x = p.x + 1i64;
++    return p.x;
++  }
++}
++
++struct Bag {
++  items : Vec<i64>,
++}
++
++impl Bag {
++  fn count(self : &Bag) -> i32 {
++    return self.items.len();
++  }
++  fn put(self : &mut Bag, item : i64) -> void {
++    self.items.push(item);
++  }
++}
++
++impl Drop for Bag {
++  fn drop(self : &mut Bag) -> void {
++    println!("drop {}", self.items.len());
++  }
++}
++
++fn count_of(b : &Bag) -> i32 {
++  return (*b).count();
++}
++
++fn put_two(b : &mut Bag) -> void {
++  (*b).put(1i64);
++  (*b).put(2i64);
++}
++
++fn main() -> i32 {
++  let p = Point { x : 7i64 };
++  let r = &p;
++  println!("{} {}", (*r).moved(), p.x);
++  let raw = &p as *const Point;
++  let from_raw = unsafe { (*raw).moved() };
++  println!("{}", from_raw);
++  let mut points = Vec<Point>::new();
++  points.push(Point { x : 30i64 });
++  println!("{} {}", points[0].moved(), points[0].x);
++  let mut b = Bag { items : Vec<i64>::new() };
++  put_two(&mut b);
++  println!("{} {}", count_of(&b), b.items.len());
++  let mut bags = Vec<Bag>::new();
++  bags.push(Bag { items : Vec<i64>::new() });
++  bags[0].put(5i64);
++  println!("{} {}", bags[0].count(), bags.len());
++  return 0;
++}
++
++// CHECK: {{^}}8 7{{$}}
++// CHECK-NEXT: {{^}}8{{$}}
++// CHECK-NEXT: {{^}}31 30{{$}}
++// CHECK-NEXT: {{^}}2 2{{$}}
++// CHECK-NEXT: {{^}}1 1{{$}}
++// CHECK-NEXT: {{^}}drop 1{{$}}
++// CHECK-NEXT: {{^}}drop 2{{$}}
++// CHECK-NOT: drop
+diff --git a/tests/backend/pass/a_method_that_borrows_self_called_on_a_branch.vx b/tests/backend/pass/a_method_that_borrows_self_called_on_a_branch.vx
+new file mode 100644
+index 000000000..f7aeaa1ce
+--- /dev/null
++++ b/tests/backend/pass/a_method_that_borrows_self_called_on_a_branch.vx
+@@ -0,0 +1,47 @@
++//===- a_method_that_borrows_self_called_on_a_branch.vx -*- Vx -*-===//
++//
++// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
++// See LICENSE for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++// Default code generator only: the legacy one cannot borrow the value that an `if` gives.
++//
++// REQUIRES: flat-codegen
++// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
++//
++// `number` takes `&self`, so it borrows the value that an `if` gives. The program can use both
++// variables after the call, and drops each of them one time.
++
++struct Ticket {
++  id : i64,
++}
++
++impl Ticket {
++  fn number(self : &Ticket) -> i64 {
++    return self.id;
++  }
++}
++
++impl Drop for Ticket {
++  fn drop(self : &mut Ticket) -> void {
++    println!("drop {}", self.id);
++  }
++}
++
++fn number_from_an_if(c : bool) -> void {
++  let a = Ticket { id : 1i64 };
++  let b = Ticket { id : 2i64 };
++  let n = (if c { a } else { b }).number();
++  println!("{} of {} {}", n, a.id, b.id);
++}
++
++fn main() -> i32 {
++  number_from_an_if(true);
++  return 0;
++}
++
++// CHECK: {{^}}1 of 1 2{{$}}
++// CHECK-NEXT: {{^}}drop 2{{$}}
++// CHECK-NEXT: {{^}}drop 1{{$}}
++// CHECK-NOT: drop
+diff --git a/tests/backend/pass/a_method_that_takes_self_by_value_called_on_a_branch.vx b/tests/backend/pass/a_method_that_takes_self_by_value_called_on_a_branch.vx
+new file mode 100644
+index 000000000..efdc6102c
+--- /dev/null
++++ b/tests/backend/pass/a_method_that_takes_self_by_value_called_on_a_branch.vx
+@@ -0,0 +1,158 @@
++//===- a_method_that_takes_self_by_value_called_on_a_branch.vx -*- Vx -*-===//
++//
++// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
++// See LICENSE for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
++// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
++//
++// `take` takes `self` by value, so it moves the value that an `if`, a `match` or an `unsafe`
++// block gives. The program drops that value one time, in `take`, before it prints "took".
++
++import core::option;
++
++struct Ticket {
++  id : i64,
++}
++
++impl Ticket {
++  fn take(self : Ticket) -> i64 {
++    return self.id;
++  }
++}
++
++impl Drop for Ticket {
++  fn drop(self : &mut Ticket) -> void {
++    println!("drop {}", self.id);
++  }
++}
++
++struct Point {
++  x : i64,
++}
++
++impl Copy for Point {}
++
++impl Point {
++  fn next(self : Point) -> i64 {
++    return self.x + 1i64;
++  }
++}
++
++fn from_an_if(c : bool) -> void {
++  let a = Ticket { id : 1i64 };
++  let b = Ticket { id : 2i64 };
++  let n = (if c { a } else { b }).take();
++  println!("took {}", n);
++}
++
++fn from_an_else_if(c : bool) -> void {
++  let a = Ticket { id : 3i64 };
++  let b = Ticket { id : 4i64 };
++  let d = Ticket { id : 5i64 };
++  let n = (if !c {
++    a
++  } else if c {
++    b
++  } else {
++    d
++  }).take();
++  println!("took {}", n);
++}
++
++fn from_a_variable_of_the_branch(c : bool) -> void {
++  let n = (if c {
++    let a = Ticket { id : 6i64 };
++    a
++  } else {
++    Ticket { id : 7i64 }
++  }).take();
++  println!("took {}", n);
++}
++
++fn from_a_match(k : i64) -> void {
++  let a = Ticket { id : 8i64 };
++  let b = Ticket { id : 9i64 };
++  let n = (match k {
++    1 => {
++      a
++    }
++    _ => {
++      b
++    }
++  }).take();
++  println!("took {}", n);
++}
++
++fn from_a_variable_of_a_pattern(maybe : Option<Ticket>) -> void {
++  let n = (match maybe {
++    Option::Some(t) => {
++      t
++    }
++    Option::None => {
++      Ticket { id : 11i64 }
++    }
++  }).take();
++  println!("took {}", n);
++}
++
++fn from_a_call_in_the_branch(c : bool, maybe : Option<Ticket>) -> void {
++  let n = (if c {
++    maybe.unwrap()
++  } else {
++    Ticket { id : 15i64 }
++  }).take();
++  println!("took {}", n);
++}
++
++fn from_an_if_in_an_unsafe_block(c : bool) -> void {
++  let a = Ticket { id : 12i64 };
++  let b = Ticket { id : 13i64 };
++  let n = (unsafe { if c { a } else { b } }).take();
++  println!("took {}", n);
++}
++
++// `next` takes a copy of the `Point`, so the block does not move the reference `m`.
++fn from_a_reference_in_an_unsafe_block() -> void {
++  let mut p = Point { x : 20i64 };
++  let m = &mut p;
++  let n = (unsafe { m }).next();
++  m.x = 30i64;
++  println!("{} {}", n, m.x);
++}
++
++fn main() -> i32 {
++  from_an_if(true);
++  from_an_else_if(true);
++  from_a_variable_of_the_branch(true);
++  from_a_match(2);
++  from_a_variable_of_a_pattern(Option<Ticket>::Some(Ticket { id : 10i64 }));
++  from_a_call_in_the_branch(true, Option<Ticket>::Some(Ticket { id : 14i64 }));
++  from_an_if_in_an_unsafe_block(true);
++  from_a_reference_in_an_unsafe_block();
++  return 0;
++}
++
++// CHECK: {{^}}drop 1{{$}}
++// CHECK-NEXT: {{^}}took 1{{$}}
++// CHECK-NEXT: {{^}}drop 2{{$}}
++// CHECK-NEXT: {{^}}drop 4{{$}}
++// CHECK-NEXT: {{^}}took 4{{$}}
++// CHECK-NEXT: {{^}}drop 5{{$}}
++// CHECK-NEXT: {{^}}drop 3{{$}}
++// CHECK-NEXT: {{^}}drop 6{{$}}
++// CHECK-NEXT: {{^}}took 6{{$}}
++// CHECK-NEXT: {{^}}drop 9{{$}}
++// CHECK-NEXT: {{^}}took 9{{$}}
++// CHECK-NEXT: {{^}}drop 8{{$}}
++// CHECK-NEXT: {{^}}drop 10{{$}}
++// CHECK-NEXT: {{^}}took 10{{$}}
++// CHECK-NEXT: {{^}}drop 14{{$}}
++// CHECK-NEXT: {{^}}took 14{{$}}
++// CHECK-NEXT: {{^}}drop 12{{$}}
++// CHECK-NEXT: {{^}}took 12{{$}}
++// CHECK-NEXT: {{^}}drop 13{{$}}
++// CHECK-NEXT: {{^}}21 30{{$}}
++// CHECK-NOT: drop
+diff --git a/tests/frontend/fail/a_method_that_takes_self_by_value_called_on_a_branch.vx b/tests/frontend/fail/a_method_that_takes_self_by_value_called_on_a_branch.vx
+new file mode 100644
+index 000000000..3ba2e21db
+--- /dev/null
++++ b/tests/frontend/fail/a_method_that_takes_self_by_value_called_on_a_branch.vx
+@@ -0,0 +1,86 @@
++//===- a_method_that_takes_self_by_value_called_on_a_branch.vx -*- Vx -*-===//
++//
++// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
++// See LICENSE for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
++//
++// `take` takes `self` by value, so it moves the value that an `if`, a `match` or an `unsafe`
++// block gives. The compiler refuses a branch that gives the value behind a reference. After the
++// call, the program cannot use a variable that a branch gave.
++
++import std::vec;
++
++struct Bag {
++  items : Vec<i64>,
++}
++
++impl Bag {
++  fn take(self : Bag) -> i32 {
++    return self.items.len();
++  }
++}
++
++fn an_if_on_two_references(c : bool, p : &Bag, q : &Bag) -> i32 {
++  return (if c { *p } else { *q }).take();
++}
++
++fn a_match_on_a_reference(k : i64, p : &Bag) -> i32 {
++  return (match k {
++    1 => {
++      *p
++    }
++    _ => {
++      Bag { items : Vec<i64>::new() }
++    }
++  }).take();
++}
++
++fn an_unsafe_block_on_a_reference(p : &Bag) -> i32 {
++  return (unsafe { *p }).take();
++}
++
++fn an_unsafe_block_on_a_raw_pointer(raw : *const Bag) -> i32 {
++  return (unsafe { *raw }).take();
++}
++
++fn a_variable_used_after_an_if(c : bool, b : Bag, d : Bag) -> i32 {
++  let n = (if c { b } else { d }).take();
++  let _kept = b;
++  return n;
++}
++
++fn a_variable_used_after_a_match(k : i64, b : Bag, d : Bag) -> i32 {
++  let n = (match k {
++    1 => {
++      b
++    }
++    _ => {
++      d
++    }
++  }).take();
++  let _kept = d;
++  return n;
++}
++
++fn a_variable_used_after_an_unsafe_block(b : Bag) -> i32 {
++  let n = (unsafe { b }).take();
++  let _kept = b;
++  return n;
++}
++
++fn main() -> i32 {
++  return 0;
++}
++
++// CHECK: Error[E4008] at {{.*}}.vx:27:18: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:27:30: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:33:7: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:42:20: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:46:20: this moves a value of type `Bag` out from behind a raw pointer, and its owner still drops it
++// CHECK: Error[E4001] at {{.*}}.vx:51:15: Use of moved or consumed linear variable: b
++// CHECK: Error[E4001] at {{.*}}.vx:64:15: Use of moved or consumed linear variable: d
++// CHECK: Error[E4001] at {{.*}}.vx:70:15: Use of moved or consumed linear variable: b
++// CHECK: 8 error(s) emitted
+diff --git a/tests/frontend/fail/a_method_that_takes_self_by_value_called_on_a_dereferenced_value.vx b/tests/frontend/fail/a_method_that_takes_self_by_value_called_on_a_dereferenced_value.vx
+new file mode 100644
+index 000000000..81df1d50f
+--- /dev/null
++++ b/tests/frontend/fail/a_method_that_takes_self_by_value_called_on_a_dereferenced_value.vx
+@@ -0,0 +1,146 @@
++//===- a_method_that_takes_self_by_value_called_on_a_dereferenced_value.vx -*- Vx -*-===//
++//
++// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
++// See LICENSE for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
++//
++// `take` takes `self` by value, so `(*p).take()` moves the value out of `*p`. The reference or
++// the raw pointer `p` does not own that value, so the compiler refuses the call. An element
++// such as `v[0]` stays in its `Vec`, so the same rule applies to it.
++
++import core::ops;
++import std::vec;
++
++struct Bag {
++  items : Vec<i64>,
++}
++
++impl Bag {
++  fn take(self : Bag) -> i32 {
++    return self.items.len();
++  }
++  fn take_with<T>(self : Bag, extra : T) -> T {
++    return extra;
++  }
++}
++
++enum Parcel {
++  Full(Bag),
++  Empty,
++}
++
++impl Parcel {
++  fn open(self : Parcel) -> i64 {
++    return 1i64;
++  }
++}
++
++// `Token` needs no cleanup, but it is not `Copy`.
++struct Token {
++  x : i64,
++}
++
++impl Token {
++  fn spend(self : Token) -> i64 {
++    return self.x;
++  }
++}
++
++impl Add for Token {
++  type Output = Token;
++  fn add(self : Token, other : Token) -> Token {
++    return Token { x : self.x + other.x };
++  }
++}
++
++trait Consume {
++  fn consume(self : Self) -> i64;
++}
++
++impl Consume for Bag {
++  fn consume(self : Self) -> i64 {
++    return 1i64;
++  }
++}
++
++fn through_a_shared_reference(p : &Bag) -> i32 {
++  return (*p).take();
++}
++
++fn through_a_mutable_reference(p : &mut Bag) -> i32 {
++  return (*p).take();
++}
++
++fn as_a_statement(p : &Bag) -> void {
++  (*p).take();
++}
++
++fn a_type_without_cleanup(p : &Token) -> i64 {
++  return (*p).spend();
++}
++
++fn one_dereference_of_two_references(pp : &&Bag) -> i32 {
++  return (*pp).take();
++}
++
++fn one_dereference_of_two_mutable_references(pp : &mut &mut Bag) -> i32 {
++  return (*pp).take();
++}
++
++fn two_dereferences_of_two_references(pp : &&Bag) -> i32 {
++  return (**pp).take();
++}
++
++fn an_element_of_a_vec(v : &Vec<Bag>) -> i32 {
++  return v[0].take();
++}
++
++fn through_a_raw_pointer(raw : *const Bag) -> i32 {
++  return unsafe { (*raw).take() };
++}
++
++fn an_element_at_a_raw_pointer(raw : *const Bag) -> i32 {
++  return unsafe { raw[0].take() };
++}
++
++fn a_generic_method(p : &Bag) -> i64 {
++  return (*p).take_with(5i64);
++}
++
++fn a_trait_method_in_a_generic_function<T : Consume>(p : &T) -> i64 {
++  return (*p).consume();
++}
++
++fn an_enum(p : &Parcel) -> i64 {
++  return (*p).open();
++}
++
++fn an_operator(p : &Token) -> i64 {
++  let sum = *p + Token { x : 1i64 };
++  return sum.x;
++}
++
++fn main() -> i32 {
++  let b = Bag { items : Vec<i64>::new() };
++  let _n = a_trait_method_in_a_generic_function(&b);
++  return 0;
++}
++
++// CHECK: Error[E4008] at {{.*}}.vx:70:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:74:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:78:4: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:82:11: this moves a value of type `Token` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:86:16: `take` takes `self` by value, so this call moves a value of type `Bag` out from behind a reference
++// CHECK: Error[E4008] at {{.*}}.vx:90:16: `take` takes `self` by value, so this call moves a value of type `Bag` out from behind a reference
++// CHECK: Error[E4008] at {{.*}}.vx:94:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:98:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:102:20: this moves a value of type `Bag` out from behind a raw pointer, and its owner still drops it
++// CHECK: Error[E4008] at {{.*}}.vx:106:22: this moves a value of type `Bag` out from behind a raw pointer, and its owner still drops it
++// CHECK: Error[E4008] at {{.*}}.vx:110:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:118:11: this moves a value of type `Parcel` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:122:13: this moves a value of type `Token` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: Error[E4008] at {{.*}}.vx:114:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
++// CHECK: 14 error(s) emitted

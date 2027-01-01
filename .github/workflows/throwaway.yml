@@ -1,106 +1,55 @@
-name: Throwaway check of fields that hold references
-
+name: Throwaway probe of method receivers
 on:
   push:
     branches: ['probe/consteval-timing']
-
 env:
   VX_VERSION_WITH_COMMIT: 1
   RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
   LLVM_KEY: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
-  NEW: >-
-    tests/backend/pass/a_borrow_of_a_field_that_holds_a_reference.vx
-    tests/backend/pass/a_field_through_a_reference_to_a_reference.vx
-    tests/backend/pass/a_field_of_a_reference_behind_a_raw_pointer.vx
-  OLD: >-
-    tests/backend/pass/a_method_call_on_a_field_behind_a_reference_field.vx
-    tests/backend/pass/a_field_written_through_a_reference_in_a_field.vx
-    tests/backend/pass/a_call_through_a_reference_runs_a_closure_or_a_function.vx
-    tests/backend/pass/borrow_of_a_borrow.vx
-    tests/backend/pass/nested_mut_reference.vx
-    tests/backend/pass/nested_reference.vx
-    tests/backend/pass/vec_iter_hands_out_references.vx
-
 jobs:
-  text:
+  build:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/install-rust
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  check:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 120
+    permissions: { actions: read, contents: read }
     strategy:
       fail-fast: false
       matrix:
-        change: [none]
+        tree: [alone, both, all]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ env.LLVM_KEY }}
-      - name: Change the compiler
-        if: matrix.change != 'none'
-        run: |
-          cat > "$RUNNER_TEMP/change.py" <<'S'
-          import sys
-          F, L, W = 'src/hir/flatten.rs', 'src/codegen/lower/expr.rs', 'src/codegen/lower/stmt.rs'
-          def sub(p, a, b):
-              s = open(p).read()
-              assert s.count(a) == 1, (a, s.count(a))
-              open(p, 'w').write(s.replace(a, b))
-          c = sys.argv[1]
-          if c == 'no-field-address':
-              sub(F, 'FieldTy::Opaque => Some(ptr_gid()),', 'FieldTy::Opaque if matches!(self.infer_ast_type(&b.expr), Some(Type::Pointer(..))) => Some(ptr_gid()),\n                        FieldTy::Opaque => None,')
-              sub(F, '                    self.load_field(parent_reg, &parent_gid, m.member.as_ref())?\n                } else {',
-                  '                    let v = self.load_field(parent_reg, &parent_gid, m.member.as_ref())?;\n                    if matches!(v.ty, LoweredTy::Ptr) && self.agg_base_gid(&b.expr).is_ok() {\n                        return Ok(v);\n                    }\n                    v\n                } else {')
-          elif c == 'no-flat-guard':
-              a = 'so the code below loads it.\n            if !matches!('
-              sub(F, a, a.replace('if !matches!', 'if true || !matches!'))
-          elif c == 'no-legacy-dereference':
-              sub(L, 'Expr::Dereference(d) => d.ty.clone().or_else(|| gen.infer_ast_type(place)),', '')
-          elif c == 'no-legacy-index':
-              sub(L, 'Expr::MemberAccess(_) | Expr::IndexAccess(_) => gen.infer_ast_type(place),', 'Expr::MemberAccess(_) => gen.infer_ast_type(place),')
-          elif c == 'no-legacy-write':
-              a = '(_, Some(T::Pointer(inner, _, _) | T::Ref(inner, _) | T::Borrow { inner, .. })) => {'
-              sub(W, a, a.replace('(_, Some', '(Expr::MemberAccess(_), Some'))
-          else:
-              raise SystemExit(c)
-          S
-          python3 "$RUNNER_TEMP/change.py" ${{ matrix.change }}
-          git diff
-      - name: Build
-        run: cargo build --release --workspace
+      - if: matrix.tree == 'alone'
+        run: git apply .github/probe/toA.patch
+      - if: matrix.tree == 'all'
+        run: git apply .github/probe/toC.patch
+      - run: cargo build --release --workspace
       - uses: actions/upload-artifact@v7
         with:
-          name: vxc-${{ matrix.change }}
+          name: vxc-${{ matrix.tree }}
           path: target/release/vxc
           retention-days: 2
-      - name: Each RUN line
+      - if: matrix.tree == 'both'
+        uses: actions/download-artifact@v7
+        with:
+          name: vxc-none
+          run-id: 53122964307
+          github-token: ${{ github.token }}
+          path: old
+      - if: matrix.tree == 'both'
         run: |
-          cat > "$RUNNER_TEMP/lines.sh" <<'S'
-          bad=0
-          for f in "$@"; do
-            while IFS= read -r cmd; do
-              if out=$(timeout 120 bash -o pipefail -c "${cmd//%s/$f}" < /dev/null 2>&1); then echo "PASS $f: $cmd"; else echo "FAIL $f: $cmd"; echo "$out" | head -40; bad=1; fi
-            done < <(sed -n 's|^// RUN: ||p' "$f")
+          scripts/build_solver_library.sh target/release/vxc
+          cp old/vxc target/release/vxc_base; chmod +x target/release/vxc_base
+          mkdir -p "$RUNNER_TEMP/c"; git ls-files 'tests/**/*.vx' 'examples/*.vx' 'packages/**/*.vx' 'benchmarks/**/*.vx' | grep -v '[?]' > "$RUNNER_TEMP/files"
+          P=.github/probe; R=$RUNNER_TEMP/c; T=target/release
+          for v in "base $T/vxc_base x" "base2 $T/vxc_base x" "new $T/vxc x" "strict $T/vxc strict" "narrow $T/vxc narrow" "broad $T/vxc broad"; do
+            set -- $v; date; timeout 900 python3 $P/corpus.py $1 $2 $3 $R/$1.json "$RUNNER_TEMP/files"
           done
-          exit $bad
-          S
-          export PATH="$PWD/target/release:$PATH" VX_NO_AST_FALLBACK=1
-          bash "$RUNNER_TEMP/lines.sh" $NEW $OLD || [ "${{ matrix.change }}" != none ]
-      - name: vx-format
-        if: ${{ !cancelled() && matrix.change == 'none' }}
-        run: ./target/release/vx-format --check $NEW
-      - name: Unit tests of the flattener
-        if: ${{ !cancelled() }}
-        run: cargo test --release --lib flatten -- --nocapture || [ "${{ matrix.change }}" != none ]
-      - name: Coverage of the default code generator
-        if: ${{ !cancelled() }}
-        run: cargo test --release -p vxc --test integration_test flat_corpus_sweep -- --nocapture
+          cd "$R"; for p in "base base2" "base new" "new strict" "new narrow" "new broad"; do set -- $p; python3 $GITHUB_WORKSPACE/$P/cmpc.py $1.json $2.json || true; done > report.txt; head -c 400000 report.txt
+      - if: ${{ !cancelled() && matrix.tree == 'both' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: report
+          path: ${{ runner.temp }}/c/report.txt

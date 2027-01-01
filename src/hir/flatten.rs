@@ -3234,6 +3234,11 @@ impl<'r> Lowerer<'r> {
                     Some(Type::Tensor(el, dims[1..].to_vec(), place))
                 }
                 Some(Type::Tensor(el, dims, _)) if dims.len() == 1 => Some(Type::Scalar(el)),
+                Some(Type::Pointer(inner, ..))
+                    if std::env::var("VX_X").is_ok_and(|v| v.split(',').any(|t| t == "broad")) =>
+                {
+                    Some(*inner)
+                }
                 // A tensor local has no AST type, but its binding gives the element.
                 None => self.tensor_number_at_in(ix, locals).map(Type::Scalar),
                 _ => None,
@@ -3476,20 +3481,41 @@ impl<'r> Lowerer<'r> {
         // `p[i].field` with `p : *mut S`: address the element in place, so a write reaches it.
         if let Expr::IndexAccess(ix) = base {
             if let Some(ptr_ty @ Type::Pointer(..)) = self.infer_ast_type(&ix.base) {
-                let Some(LoweredTy::Aggregate(gid)) = self.pointer_elem_synth(&ptr_ty) else {
+                let elem = self.pointer_elem_synth(&ptr_ty);
+                if let Some(LoweredTy::Aggregate(gid)) = elem {
+                    let place = self.lower_place(base)?;
+                    let tagged = self.emit_typed(
+                        Opcode::Cast,
+                        place.reg,
+                        Register(0),
+                        LoweredTy::Aggregate(gid),
+                        0,
+                    );
+                    return Ok((tagged.reg, gid));
+                }
+                let narrow =
+                    std::env::var("VX_X").is_ok_and(|v| v.split(',').any(|t| t == "narrow"));
+                if narrow && matches!(elem, Some(LoweredTy::Ptr)) {
+                    let gid = self.agg_gid_synth(deref_to_pointee(&ptr_ty)).ok_or(
+                        Decline::TypeNotModelled {
+                            what: "an aggregate with no GID",
+                        },
+                    )?;
+                    let v = self.lower_expr(base)?;
+                    let tagged = self.emit_typed(
+                        Opcode::Cast,
+                        v.reg,
+                        Register(0),
+                        LoweredTy::Aggregate(gid),
+                        0,
+                    );
+                    return Ok((tagged.reg, gid));
+                }
+                if !std::env::var("VX_X").is_ok_and(|v| v.split(',').any(|t| t == "broad")) {
                     return Err(Decline::TypeNotModelled {
                         what: "a field of a pointer element that is not a struct",
                     });
-                };
-                let place = self.lower_place(base)?;
-                let tagged = self.emit_typed(
-                    Opcode::Cast,
-                    place.reg,
-                    Register(0),
-                    LoweredTy::Aggregate(gid),
-                    0,
-                );
-                return Ok((tagged.reg, gid));
+                }
             }
         }
         // A field as a base. A by-value nested-aggregate field (`outer.inner.a`) is addressed with a
