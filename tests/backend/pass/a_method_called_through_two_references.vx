@@ -96,7 +96,7 @@ fn area_of<T : Area>(p : &&T) -> i64 {
   return p.area();
 }
 
-fn sum_times<T>(p : &&Pair, times : i64, unused : T) -> i64 {
+fn sum_times<T>(p : &&Pair, times : i64, _unused : T) -> i64 {
   let mut total = 0i64;
   for i in 0..times {
     total = total + p.sum();
