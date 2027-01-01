@@ -5144,7 +5144,7 @@ impl<'a> TypeChecker<'a> {
     /// Whether `method`, called on `receiver`, takes `self` by value, so that the call moves the
     /// receiver. A receiver that is a reference or a raw pointer stays in place: the call takes
     /// what it points at, which `check_receiver_taken_through` checks.
-    fn method_takes_self_by_value(
+    pub(crate) fn method_takes_self_by_value(
         &mut self,
         receiver: &Expr,
         method: &crate::symbol::Symbol,
@@ -5209,17 +5209,6 @@ impl<'a> TypeChecker<'a> {
                 // A call that gives the receiver runs as in a `let`, so it moves what it takes:
                 // `r.unwrap().len()` moves `r`.
                 let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
-                // `(*p).take()`, where `take` takes `self` by value, moves the value out of `*p`,
-                // as `take(*p)` does. A variable or a field is moved after the method is found.
-                let moves_the_receiver = receiver_is_a_call
-                    || (matches!(
-                        &**obj,
-                        Expr::Dereference(_)
-                            | Expr::IndexAccess(_)
-                            | Expr::UnsafeBlock(_)
-                            | Expr::If(_)
-                            | Expr::Match(_)
-                    ) && self.method_takes_self_by_value(obj, _method));
                 // Found before the check too: the place that the call uses after its arguments.
                 let receiver_place = Self::place_used_after_arguments(obj);
                 // `v[i].grow(..)`, where `grow` takes `&mut self`, changes the element. So the
@@ -5246,7 +5235,19 @@ impl<'a> TypeChecker<'a> {
                     .unwrap_or_default();
                 let operands = !arg_names.is_empty()
                     && self.start_the_operands(arg_names.iter().flatten().cloned().collect());
-                let mut base_ty = self.check_expr_type_flag(obj, moves_the_receiver);
+                // `(*p).take()`, where `take` takes `self` by value, moves the value out of `*p`,
+                // as `take(*p)` does. A variable or a field is moved after the method is found.
+                if matches!(
+                    &**obj,
+                    Expr::Dereference(_)
+                        | Expr::IndexAccess(_)
+                        | Expr::UnsafeBlock(_)
+                        | Expr::If(_)
+                        | Expr::Match(_)
+                ) {
+                    self.receiver_of = Some(_method.clone());
+                }
+                let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
                 self.allow_cross_topology = prev_allow;
                 self.warn_wait_in_drop(&base_ty, _method, &method_span);
 

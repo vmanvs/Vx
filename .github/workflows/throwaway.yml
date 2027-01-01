@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        change: [none, revert, no-dereference, no-index, no-unsafe, no-if, no-match, always-moves, no-reference-guard]
+        change: [none, revert, no-dereference, no-index, no-unsafe, no-if, no-match, no-then, no-else, no-last-statement, no-reference-guard, always-moves]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
@@ -45,31 +45,35 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/change.py" <<'S'
           import sys
-          p = 'src/hir/check/calls.rs'
+          C, K, X = 'src/hir/check/calls.rs', 'src/hir/check/control.rs', 'src/hir/expr.rs'
+          bar = '\n                        | '
+          set_ = 'self.receiver_of = Some(_method.clone());'
+          guard = 'if matches!(ty, Type::Borrow { .. } | Type::Pointer(..)) {\n            return false;'
+          last = 'self.receiver_of = receiver_of.clone().filter(|_| is_value);'
+          kind = {
+              'revert': (C, set_, ''),
+              'no-dereference': (C, 'Expr::Dereference(_)' + bar + 'Expr::IndexAccess(_)', 'Expr::IndexAccess(_)'),
+              'no-index': (C, bar + 'Expr::IndexAccess(_)' + bar + 'Expr::UnsafeBlock(_)', bar + 'Expr::UnsafeBlock(_)'),
+              'no-unsafe': (C, bar + 'Expr::UnsafeBlock(_)' + bar + 'Expr::If(_)', bar + 'Expr::If(_)'),
+              'no-if': (C, bar + 'Expr::If(_)' + bar + 'Expr::Match(_)', bar + 'Expr::Match(_)'),
+              'no-match': (C, bar + 'Expr::If(_)' + bar + 'Expr::Match(_)', bar + 'Expr::If(_)'),
+              'no-then': (K, 'self.receiver_of = receiver_of.clone();\n            let uncertain', 'let uncertain'),
+              'no-else': (K, 'self.receiver_of = receiver_of;\n                    let uncertain', 'let uncertain'),
+              'no-last-statement': (X, last, ''),
+              'no-reference-guard': (C, guard, guard.replace('if matches!', 'if false && matches!')),
+              'always-moves': (C, guard, guard.replace('return false', 'return true').replace('if matches!', 'if true || matches!')),
+          }
+          p, a, b = kind[sys.argv[1]]
           s = open(p).read()
-          def sub(a, b):
-              global s
-              assert s.count(a) == 1, (a, s.count(a))
-              s = s.replace(a, b)
-          call = '&& self.method_takes_self_by_value(obj, _method)'
-          body = 'let ty = self.operand_type_without_diagnostics(receiver);\n        if matches!(ty, Type::Borrow { .. } | Type::Pointer(..)) {\n            return false;'
-          kind = {'no-dereference': ('Expr::Dereference(_)\n                            | Expr::IndexAccess(_)', 'Expr::IndexAccess(_)'),
-                  'no-index': ('\n                            | Expr::IndexAccess(_)\n                            | Expr::UnsafeBlock(_)', '\n                            | Expr::UnsafeBlock(_)'),
-                  'no-unsafe': ('\n                            | Expr::UnsafeBlock(_)\n                            | Expr::If(_)', '\n                            | Expr::If(_)'),
-                  'no-if': ('\n                            | Expr::If(_)\n                            | Expr::Match(_)', '\n                            | Expr::Match(_)'),
-                  'no-match': ('\n                            | Expr::If(_)\n                            | Expr::Match(_)', '\n                            | Expr::If(_)'),
-                  'revert': (call, '&& false && self.method_takes_self_by_value(obj, _method)'),
-                  'always-moves': (call, '&& (true || self.method_takes_self_by_value(obj, _method))'),
-                  'no-reference-guard': (body, body.replace('if matches!', 'if false && matches!'))}
-          sub(*kind[sys.argv[1]])
-          open(p, 'w').write(s)
+          assert s.count(a) == 1, (a, s.count(a))
+          open(p, 'w').write(s.replace(a, b))
           S
           python3 "$RUNNER_TEMP/change.py" ${{ matrix.change }}
           git diff
       - name: Build
         run: |
           cargo build --release --workspace
-          scripts/build_solver_library.sh target/release/vxc
+          scripts/build_solver_library.sh target/release/vxc || [ "${{ matrix.change }}" != none ]
       - name: What the compiler says
         run: |
           export PATH="$PWD/target/release:$PATH" VX_NO_AST_FALLBACK=1
