@@ -98,6 +98,15 @@ fn from_a_variable_of_a_pattern(maybe : Option<Ticket>) -> void {
   println!("took {}", n);
 }
 
+fn from_a_call_in_the_branch(c : bool, maybe : Option<Ticket>) -> void {
+  let n = (if c {
+    maybe.unwrap()
+  } else {
+    Ticket { id : 15i64 }
+  }).take();
+  println!("took {}", n);
+}
+
 fn from_an_if_in_an_unsafe_block(c : bool) -> void {
   let a = Ticket { id : 12i64 };
   let b = Ticket { id : 13i64 };
@@ -120,6 +129,7 @@ fn main() -> i32 {
   from_a_variable_of_the_branch(true);
   from_a_match(2);
   from_a_variable_of_a_pattern(Option<Ticket>::Some(Ticket { id : 10i64 }));
+  from_a_call_in_the_branch(true, Option<Ticket>::Some(Ticket { id : 14i64 }));
   from_an_if_in_an_unsafe_block(true);
   from_a_reference_in_an_unsafe_block();
   return 0;
@@ -139,6 +149,8 @@ fn main() -> i32 {
 // CHECK-NEXT: {{^}}drop 8{{$}}
 // CHECK-NEXT: {{^}}drop 10{{$}}
 // CHECK-NEXT: {{^}}took 10{{$}}
+// CHECK-NEXT: {{^}}drop 14{{$}}
+// CHECK-NEXT: {{^}}took 14{{$}}
 // CHECK-NEXT: {{^}}drop 12{{$}}
 // CHECK-NEXT: {{^}}took 12{{$}}
 // CHECK-NEXT: {{^}}drop 13{{$}}

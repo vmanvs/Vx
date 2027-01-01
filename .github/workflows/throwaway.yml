@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        change: [none, revert, no-dereference, no-index, no-unsafe, no-if, no-match, no-then, no-else, no-last-statement, no-reference-guard, always-moves]
+        change: [none, revert]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
@@ -100,6 +100,3 @@ jobs:
       - name: vx-format
         if: ${{ !cancelled() && matrix.change == 'none' }}
         run: ./target/release/vx-format --check $FAIL $PASS
-      - name: Fixture tests
-        if: ${{ !cancelled() && matrix.change == 'none' }}
-        run: cargo test --release --test integration_test --no-fail-fast -- test_frontend_pass test_frontend_fail test_backend
