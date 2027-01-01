@@ -3140,16 +3140,16 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
         // reference would give its own stack slot, and a field that holds a reference would give
         // its own address in the struct. So the value of the reference is lowered instead.
         let prev_lvalue = gen.is_lvalue_context;
-        let base_is_a_reference = match &**base {
-            Expr::Identifier(id) => holds_a_reference(gen, gen.local_of(id)),
-            Expr::MemberAccess(_) => matches!(
-                gen.infer_ast_type(base),
-                Some(
-                    syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..)
-                )
-            ),
-            _ => false,
+        let type_of_base = match &**base {
+            Expr::Identifier(id) => ast_type_of_local(gen, gen.local_of(id)).cloned(),
+            Expr::MemberAccess(_) | Expr::IndexAccess(_) => gen.infer_ast_type(base),
+            Expr::Dereference(d) => d.ty.clone().or_else(|| gen.infer_ast_type(base)),
+            _ => None,
         };
+        let base_is_a_reference = matches!(
+            type_of_base,
+            Some(syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..))
+        );
         if base_is_a_reference {
             gen.is_lvalue_context = false;
         }

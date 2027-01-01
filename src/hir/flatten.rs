@@ -2605,13 +2605,10 @@ impl<'r> Lowerer<'r> {
                         FieldTy::Nominal(gid) => Some(*gid),
                         FieldTy::Scalar(e) => Some(scalar_gid(e)),
                         FieldTy::Vector(e, lanes) => Some(vector_gid(e, *lanes)),
-                        // A pointer field, such as the `*mut T` that `SharedCell<*mut T>` holds.
-                        FieldTy::Opaque
-                            if matches!(self.infer_ast_type(&b.expr), Some(Type::Pointer(..))) =>
-                        {
-                            Some(ptr_gid())
-                        }
-                        _ => None,
+                        // A field that holds a pointer, a reference or a function.
+                        FieldTy::Opaque => Some(ptr_gid()),
+                        // A borrow of a tensor is the tensor itself.
+                        FieldTy::Tensor(..) => None,
                     };
                     if let Some(gid) = addr_gid {
                         return Ok(Val {
@@ -2619,12 +2616,7 @@ impl<'r> Lowerer<'r> {
                             ty: LoweredTy::Ptr,
                         });
                     }
-                    let v = self.load_field(parent_reg, &parent_gid, m.member.as_ref())?;
-                    // A pointer to an aggregate is the borrow itself.
-                    if matches!(v.ty, LoweredTy::Ptr) && self.agg_base_gid(&b.expr).is_ok() {
-                        return Ok(v);
-                    }
-                    v
+                    self.load_field(parent_reg, &parent_gid, m.member.as_ref())?
                 } else {
                     self.lower_expr(&b.expr)?
                 };
@@ -3457,23 +3449,29 @@ impl<'r> Lowerer<'r> {
                     return self.lower_agg_base_value(&place);
                 }
             }
-            let gid = self.agg_base_gid(base)?; // the pointee (Vec<T>)
-            let v = self.lower_expr(&d.expr)?; // lower the pointer, not the deref
-            if !matches!(v.ty, LoweredTy::Ptr) {
-                return Err(Decline::TypeNotModelled {
-                    what: "an aggregate base that is not a pointer",
-                });
+            // With `p : &&S`, `*p` is itself a reference, so the code below loads it.
+            if !matches!(
+                self.infer_ast_type(base),
+                Some(Type::Pointer(..) | Type::Borrow { .. } | Type::Ref(..))
+            ) {
+                let gid = self.agg_base_gid(base)?; // the pointee (Vec<T>)
+                let v = self.lower_expr(&d.expr)?; // lower the pointer, not the deref
+                if !matches!(v.ty, LoweredTy::Ptr) {
+                    return Err(Decline::TypeNotModelled {
+                        what: "an aggregate base that is not a pointer",
+                    });
+                }
+                // A pointer loaded from a local does not say what it points to. The cast tells
+                // the emitter, so the field op can address the field.
+                let tagged = self.emit_typed(
+                    Opcode::Cast,
+                    v.reg,
+                    Register(0),
+                    LoweredTy::Aggregate(gid),
+                    0,
+                );
+                return Ok((tagged.reg, gid));
             }
-            // A pointer loaded from a local does not say what it points to. The cast tells the
-            // emitter, so the field op can address the field.
-            let tagged = self.emit_typed(
-                Opcode::Cast,
-                v.reg,
-                Register(0),
-                LoweredTy::Aggregate(gid),
-                0,
-            );
-            return Ok((tagged.reg, gid));
         }
         // `p[i].field` with `p : *mut S`: address the element in place, so a write reaches it.
         if let Expr::IndexAccess(ix) = base {
