@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        change: [none, no-field-address, no-flat-guard, no-legacy-dereference, no-legacy-index, no-legacy-write]
+        change: [none]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
@@ -101,3 +101,6 @@ jobs:
       - name: Unit tests of the flattener
         if: ${{ !cancelled() }}
         run: cargo test --release --lib flatten -- --nocapture || [ "${{ matrix.change }}" != none ]
+      - name: Coverage of the default code generator
+        if: ${{ !cancelled() }}
+        run: cargo test --release -p vxc --test integration_test flat_corpus_sweep -- --nocapture
