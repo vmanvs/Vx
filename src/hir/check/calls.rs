@@ -4991,11 +4991,9 @@ impl<'a> TypeChecker<'a> {
         // Rewrite AST from MethodCall to FunctionCall
         let mut call_args = vec![];
         if let Some(first_param) = method_func.params.first() {
-            let (param_layers, _) = peel_receiver_refs(&first_param.1);
-            let (obj_layers, _) = peel_receiver_refs(base_ty);
+            let (param_layers, _) = Self::peel_receiver_refs(&first_param.1);
+            let (obj_layers, _) = Self::peel_receiver_refs(base_ty);
             let param_is_ref = !param_layers.is_empty();
-            let strict = !self.speculating
-                && std::env::var("VX_X").is_ok_and(|v| v.split(',').any(|t| t == "strict"));
             let is_mut = match &first_param.1 {
                 Type::Borrow { is_mut: m, .. } => *m,
                 Type::Pointer(_, _, m) => *m,
@@ -5009,22 +5007,10 @@ impl<'a> TypeChecker<'a> {
                     obj_layers
                         .iter()
                         .any(|l| matches!(l, Type::Borrow { is_mut: false, .. }))
-                        || (strict && self.shared_reference_in_named_place(obj).is_some())
                 } else {
                     // `t[2].scale(..)` with `t : &Tensor<..>`.
                     self.shared_reference_in_named_place(obj).is_some()
                 };
-                if strict
-                    && obj_layers
-                        .iter()
-                        .any(|l| matches!(l, Type::Pointer(_, _, false)))
-                {
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E4006,
-                        format!("STRICT `{method}` through a `*const` pointer"),
-                        Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
-                    );
-                }
                 if !obj_is_ref {
                     // Through a shared reference, a `mut` variable would not help.
                     let read_only = (!through_shared)
@@ -5048,6 +5034,20 @@ impl<'a> TypeChecker<'a> {
                         ),
                         Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
                     );
+                } else if !self.speculating
+                    && obj_layers
+                        .iter()
+                        .any(|l| matches!(l, Type::Pointer(_, _, false)))
+                {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E4006,
+                        format!(
+                            "`{method}` takes `&mut self`, and this calls it through a `*const` \
+                             pointer, which only allows reading. Use a `*mut` pointer to change \
+                             the memory"
+                        ),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+                    );
                 }
             }
 
@@ -5058,6 +5058,8 @@ impl<'a> TypeChecker<'a> {
                     span: Span::default(),
                 }));
             } else {
+                // `r.f()` is `f(*r)` when `f` takes `self` by value, or takes `&self` and `r` is a
+                // reference to a reference.
                 let mut receiver = (*obj).clone();
                 for _ in param_layers.len()..obj_layers.len() {
                     receiver = Expr::Dereference(DereferenceExpr::new(Box::new(receiver), span));
@@ -5128,6 +5130,20 @@ impl<'a> TypeChecker<'a> {
         (ret_ty, func_call)
     }
 
+    /// The references and raw pointers around the type of a receiver, from the outside in, and the
+    /// type that they lead to. `resolve_method_in_impls` looks through the same ones.
+    fn peel_receiver_refs(ty: &Type) -> (Vec<&Type>, &Type) {
+        let mut layers = Vec::new();
+        let mut target = ty;
+        while let Type::Borrow { inner, .. } | Type::Pointer(inner, _, _) | Type::Ref(inner, _) =
+            target
+        {
+            layers.push(target);
+            target = inner;
+        }
+        (layers, target)
+    }
+
     /// `r.f()` for a method `f` that takes `self` by value passes `*r`. A reference cannot give
     /// away a value that is not `Copy` (E4008).
     /// Whether `place` is an index, `a[i]`, or reaches one through fields, `a[i].f`.
@@ -5156,20 +5172,20 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_receiver_taken_through(&mut self, base_ty: &Type, method: &str, span: &Span) {
-        let (layers, inner) = peel_receiver_refs(base_ty);
+        let (layers, target) = Self::peel_receiver_refs(base_ty);
         match layers.last() {
-            Some(Type::Borrow { .. }) if inner.is_linear() && !self.is_copy(inner) => {
+            Some(Type::Borrow { .. }) if target.is_linear() && !self.is_copy(target) => {
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E4008,
                     format!(
                         "`{method}` takes `self` by value, so this call moves a value of type \
-                         `{inner}` out from behind a reference, which does not own it. Call \
+                         `{target}` out from behind a reference, which does not own it. Call \
                          `{method}` on the value itself, or on a clone of it"
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                 );
             }
-            Some(Type::Pointer(..)) => self.refuse_move_through_raw_pointer(inner, true, span),
+            Some(Type::Pointer(..)) => self.refuse_move_through_raw_pointer(target, true, span),
             _ => {}
         }
     }
@@ -5284,7 +5300,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 let errors_before_args = self.errors.inner.len();
                 let moved_before_args = self.moved_marks_before_arguments(receiver_place.as_ref());
-                let receiver = peel_receiver_refs(&base_ty).1;
+                let (_, receiver) = Self::peel_receiver_refs(&base_ty);
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
                 let mut kept_by_arguments = Vec::new();
@@ -5638,12 +5654,9 @@ impl<'a> TypeChecker<'a> {
                     }
                     // The method reads or changes the value that a raw pointer points at, as
                     // `p.field` does.
-                    if peel_receiver_refs(&base_ty)
-                        .0
-                        .iter()
-                        .any(|l| matches!(l, Type::Pointer(..)))
-                        && !self.speculating
-                    {
+                    let (layers, _) = Self::peel_receiver_refs(&base_ty);
+                    let through_raw = layers.iter().any(|l| matches!(l, Type::Pointer(..)));
+                    if through_raw && !self.speculating {
                         let what = format!("Calling `{_method}` through a raw pointer");
                         self.require_unsafe_raw_access(&what, &method_span);
                     }
@@ -6797,16 +6810,4 @@ mod impl_choice_tests {
             &wrapped(named("G", None))
         ));
     }
-}
-
-/// The references and raw pointers around a receiver's type, from the outside in, and the type
-/// that they lead to.
-fn peel_receiver_refs(ty: &Type) -> (Vec<&Type>, &Type) {
-    let mut layers = Vec::new();
-    let mut cur = ty;
-    while let Type::Borrow { inner, .. } | Type::Pointer(inner, _, _) | Type::Ref(inner, _) = cur {
-        layers.push(cur);
-        cur = inner;
-    }
-    (layers, cur)
 }

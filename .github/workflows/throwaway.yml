@@ -1,4 +1,4 @@
-name: Throwaway probe of method receivers
+name: Throwaway check of method receivers and fields behind references
 on:
   push:
     branches: ['probe/consteval-timing']
@@ -6,50 +6,51 @@ env:
   VX_VERSION_WITH_COMMIT: 1
   RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
   LLVM_KEY: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
+  NEW: >-
+    tests/backend/pass/a_method_called_through_two_references.vx
+    tests/frontend/fail/a_method_called_through_two_references_is_checked.vx
+  OLD: >-
+    tests/backend/pass/a_method_that_takes_self_by_value_called_through_a_reference.vx
+    tests/backend/pass/a_method_call_on_a_field_behind_a_reference_field.vx
+    tests/frontend/fail/a_method_that_takes_self_by_value_moves_out_of_a_reference.vx
+    tests/frontend/fail/a_method_call_through_a_raw_pointer_needs_unsafe.vx
+    tests/frontend/fail/a_write_method_on_an_element_changes_the_vector.vx
+    tests/frontend/fail/method_mutability.vx
+    tests/frontend/fail/moving_a_value_out_through_a_raw_pointer.vx
 jobs:
-  build:
+  text:
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-rust
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+  check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        tree: [alone, both, all]
+        change: [none, no-dereferences, no-shared, no-const, no-move, no-unsafe, no-receiver]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
       - uses: ./.github/actions/use-own-llvm
         with:
           key: ${{ env.LLVM_KEY }}
-      - if: matrix.tree == 'alone'
-        run: git apply .github/probe/toA.patch
-      - if: matrix.tree == 'all'
-        run: git apply .github/probe/toC.patch
+      - if: matrix.change != 'none'
+        run: python3 .github/probe/change.py ${{ matrix.change }} && git diff
       - run: cargo build --release --workspace
+      - run: scripts/build_solver_library.sh target/release/vxc
       - uses: actions/upload-artifact@v7
         with:
-          name: vxc-${{ matrix.tree }}
+          name: vxc-${{ matrix.change }}
           path: target/release/vxc
           retention-days: 2
-      - if: matrix.tree == 'both'
-        uses: actions/download-artifact@v7
-        with:
-          name: vxc-none
-          run-id: 53122964307
-          github-token: ${{ github.token }}
-          path: old
-      - if: matrix.tree == 'both'
+      - name: Each RUN line
         run: |
-          scripts/build_solver_library.sh target/release/vxc
-          cp old/vxc target/release/vxc_base; chmod +x target/release/vxc_base
-          mkdir -p "$RUNNER_TEMP/c"; git ls-files 'tests/**/*.vx' 'examples/*.vx' 'packages/**/*.vx' 'benchmarks/**/*.vx' | grep -v '[?]' > "$RUNNER_TEMP/files"
-          P=.github/probe; R=$RUNNER_TEMP/c; T=target/release
-          for v in "base $T/vxc_base x" "base2 $T/vxc_base x" "new $T/vxc x" "strict $T/vxc strict" "narrow $T/vxc narrow" "broad $T/vxc broad"; do
-            set -- $v; date; timeout 900 python3 $P/corpus.py $1 $2 $3 $R/$1.json "$RUNNER_TEMP/files"
-          done
-          cd "$R"; for p in "base base2" "base new" "new strict" "new narrow" "new broad"; do set -- $p; python3 $GITHUB_WORKSPACE/$P/cmpc.py $1.json $2.json || true; done > report.txt; head -c 400000 report.txt
-      - if: ${{ !cancelled() && matrix.tree == 'both' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: report
-          path: ${{ runner.temp }}/c/report.txt
+          export PATH="$PWD/target/release:$PATH" VX_NO_AST_FALLBACK=1
+          bash .github/probe/lines.sh $NEW $OLD || [ "${{ matrix.change }}" != none ]
+      - if: ${{ !cancelled() && matrix.change == 'none' }}
+        run: ./target/release/vx-format --check $NEW
