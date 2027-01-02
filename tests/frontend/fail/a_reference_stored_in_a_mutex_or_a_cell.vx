@@ -11,6 +11,7 @@
 // `&m` can store a reference in `m`. Each function of the first group stores a reference to an
 // element of the `Vec` `b`, and then drops `b` while `m` or `c` still holds the reference. Each
 // function of the second group stores a reference to a variable that ends before the `Mutex` does.
+// The function at the end is correct: `b` lives longer than each `Mutex`.
 
 import core::cell;
 import core::marker;
@@ -245,6 +246,23 @@ fn store_from_a_block_with_a_lock(a : &i64) -> i64 {
     put_guarded(&mut g, &x);
   }
   return *m.into_inner();
+}
+
+fn keep_references(a : &i64) -> i64 {
+  let b = vec_of(42);
+  let m = Mutex<&i64>::new(a);
+  put(&m, b.get_ref(0));
+  put_wrapped(&Wrap { m : &m }, b.get_ref(0));
+  let mut g = m.lock();
+  put_guarded(&mut g, b.get_ref(0));
+  drop(g);
+  let all = Mutex<Vec<&i64>>::new(Vec<&i64>::new());
+  let mut lock = all.lock();
+  lock.get().push(b.get_ref(0));
+  drop(lock);
+  all.lock().get().push(a);
+  let refs = all.into_inner();
+  return *m.into_inner() + *refs[0] + *refs[1];
 }
 
 fn main() -> i32 {
