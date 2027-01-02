@@ -59,7 +59,7 @@ impl<T> Handle<T> {
 }
 
 fn set_through(h : &Handle<&i64>, v : &i64) -> void {
-  h.set(v);
+  Handle::set(h, v);
 }
 
 struct Wrap {
