@@ -685,31 +685,33 @@ fn struct_address_through_pointer<'c>(
     LowerError,
 > {
     use syntax::Type as T;
-    // The expression that gives the pointer, the type of the struct it points at, and whether
-    // the pointer is the address of the expression and not its value.
-    let (ptr_expr, pointee, by_address) = match (place, super::expr::type_of_place(gen, place)) {
-        (Expr::Identifier(_), _) => return Ok(None),
-        // `place` is itself a pointer: `m.r`, or `*p` with `p : &mut &mut S`.
-        (_, Some(T::Pointer(inner, _, _) | T::Ref(inner, _) | T::Borrow { inner, .. })) => {
-            (place, *inner, false)
-        }
-        (Expr::Dereference(d), _) => match gen.infer_ast_type(&d.expr) {
+    // The expression that gives the pointer, and the type of the struct it points at.
+    let (ptr_expr, pointee) = match place {
+        Expr::Dereference(d) => match gen.infer_ast_type(&d.expr) {
             Some(T::Pointer(inner, _, _) | T::Ref(inner, _) | T::Borrow { inner, .. }) => {
-                (d.expr.as_ref(), *inner, false)
+                (d.expr.as_ref(), *inner)
             }
             _ => return Ok(None),
         },
-        // `(*p).inner`: a struct field of a struct behind a pointer.
-        (Expr::MemberAccess(m), Some(_)) => {
-            let Some((ptr, parent, block)) = struct_address_through_pointer(gen, block, &m.base)?
-            else {
-                return Ok(None);
-            };
-            return Ok(field_address(gen, &block, ptr, &parent, &m.member)?
-                .map(|(field_ptr, field)| (field_ptr, field, block)));
-        }
-        (Expr::IndexAccess(ix), _) => match gen.infer_ast_type(&ix.base) {
-            Some(T::Pointer(inner, _, _)) => (place, *inner, true),
+        Expr::MemberAccess(m) => match gen.infer_ast_type(place) {
+            Some(T::Pointer(inner, _, _) | T::Ref(inner, _) | T::Borrow { inner, .. }) => {
+                (place, *inner)
+            }
+            // `(*p).inner`: a struct field of a struct behind a pointer.
+            Some(_) => {
+                let Some((ptr, parent, block)) =
+                    struct_address_through_pointer(gen, block, &m.base)?
+                else {
+                    return Ok(None);
+                };
+                return Ok(field_address(gen, &block, ptr, &parent, &m.member)?
+                    .map(|(field_ptr, field)| (field_ptr, field, block)));
+            }
+            None => return Ok(None),
+        },
+        // `p[i]` is lowered as a place below, which gives the address of the element.
+        Expr::IndexAccess(ix) => match gen.infer_ast_type(&ix.base) {
+            Some(T::Pointer(inner, _, _)) => (place, *inner),
             _ => return Ok(None),
         },
         _ => return Ok(None),
@@ -718,7 +720,7 @@ fn struct_address_through_pointer<'c>(
         return Ok(None);
     }
     let prev_lvalue = gen.is_lvalue_context;
-    gen.is_lvalue_context = by_address;
+    gen.is_lvalue_context = prev_lvalue || matches!(place, Expr::IndexAccess(_));
     let lowered = gen.generate_expr(ptr_expr, block);
     gen.is_lvalue_context = prev_lvalue;
     let (ptr_val, ptr_ty, block) = lowered?;
@@ -1554,16 +1556,37 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             };
             return assign.lower(gen, block);
         }
-        // `(*v.index_mut(i)).n op= x`, from `v[i].n op= x`: the call runs once, and the field
-        // is read and written at the address that it gives.
+        // `(*v.index_mut(i)).n op= x`, from `v[i].n op= x`, and `*f() op= x`: the call runs
+        // once, and the place is read and written at the address that it gives.
         let mut block = block;
-        let mut field_place = None;
+        let mut place_address = None;
         if let Expr::MemberAccess(m) = lhs {
             if runs_a_call(lhs) {
                 if let Some((ptr, parent, b)) = struct_address_through_pointer(gen, block, &m.base)?
                 {
                     block = b;
-                    field_place = field_address(gen, &block, ptr, &parent, &m.member)?;
+                    place_address = field_address(gen, &block, ptr, &parent, &m.member)?;
+                }
+            }
+        }
+        if let Expr::Dereference(d) = lhs {
+            let pointee = gen
+                .infer_ast_type(&d.expr)
+                .and_then(|t| super::expr::deref_pointee_type(&t));
+            if let (true, Some(pointee)) = (runs_a_call(&d.expr), pointee) {
+                let lowered = gen.lower_type(&pointee)?;
+                // A number or a vector of numbers. A tensor is a memref, and has its own path.
+                let number = lowered.is_integer()
+                    || lowered.is_vector()
+                    || super::expr::is_float_arith(lowered);
+                if number && !gen.is_memref(&lowered) {
+                    let (ptr, ptr_ty, b) = super::expr::deref_target(gen, d.expr.as_ref(), block)?;
+                    assert!(
+                        ptr_ty.is_llvm_pointer_type(),
+                        "a reference that a call gives is a pointer, not {ptr_ty}"
+                    );
+                    block = b;
+                    place_address = Some((ptr, pointee));
                 }
             }
         }
@@ -1579,7 +1602,7 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
         // `t += u` on a whole tensor is `t = t + u`: the operator makes a loop over the elements.
         let whole_tensor = matches!(lhs, Expr::Identifier(_))
             && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Tensor(_, dims, _)) if !dims.is_empty());
-        if field_place.is_none()
+        if place_address.is_none()
             && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_))
                 || through_raw_pointer
                 || whole_tensor)
@@ -1608,10 +1631,10 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
         } else {
             None
         };
-        let (lhs_val, ty, block) = if let Some((field_ptr, field)) = &field_place {
-            let ty = gen.lower_type(field)?;
+        let (lhs_val, ty, block) = if let Some((place_ptr, place_ty)) = &place_address {
+            let ty = gen.lower_type(place_ty)?;
             let load = OperationBuilder::new("llvm.load", gen.loc())
-                .add_operands(&[*field_ptr])
+                .add_operands(&[*place_ptr])
                 .add_results(&[ty])
                 .build()?;
             (block.append_operation(load).result(0)?.into(), ty, block)
@@ -1683,10 +1706,10 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
                 }
                 return Ok(Some(block));
             }
-        } else if let Some((field_ptr, _)) = field_place {
+        } else if let Some((place_ptr, _)) = place_address {
             block.append_operation(
                 OperationBuilder::new("llvm.store", gen.loc())
-                    .add_operands(&[result_val, field_ptr])
+                    .add_operands(&[result_val, place_ptr])
                     .build()?,
             );
             return Ok(Some(block));

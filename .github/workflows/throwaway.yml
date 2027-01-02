@@ -1,4 +1,4 @@
-name: Throwaway check of method receivers and fields behind references
+name: Throwaway check of bounds at calls
 on:
   push:
     branches: ['probe/consteval-timing']
@@ -7,17 +7,20 @@ env:
   RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
   LLVM_KEY: llvm-ubuntu26-X64-fd3da53c8f067378850b6b9de989d62050adefe89ed71c807564e2545be94b84
   NEW: >-
-    tests/backend/pass/a_borrow_of_a_field_that_holds_a_reference.vx
-    tests/backend/pass/a_field_of_a_reference_behind_a_raw_pointer.vx
-    tests/backend/pass/a_field_through_a_reference_to_a_reference.vx
+    tests/backend/pass/calls_that_meet_the_bounds_of_an_impl_and_a_method.vx
+    tests/frontend/fail/a_call_checks_the_bounds_of_a_method.vx
+    tests/frontend/fail/a_static_call_checks_the_bounds_of_its_impl.vx
+    tests/frontend/fail/trait_generic_method_bound_holds.vx
   OLD: >-
-    tests/backend/pass/a_method_called_through_two_references.vx
-    tests/backend/pass/host_code_moves_a_tensor_in_gpu_memory.vx
-    tests/frontend/fail/a_method_called_through_two_references_is_checked.vx
-    tests/backend/pass/a_method_call_on_a_field_behind_a_reference_field.vx
-    tests/backend/pass/a_field_written_through_a_reference_in_a_field.vx
-    tests/backend/pass/a_call_through_a_reference_runs_a_closure_or_a_function.vx
-    tests/backend/pass/a_view_of_raw_memory_as_a_rank_1_tensor.vx
+    tests/frontend/fail/a_pkg_impl_from_another_package.vx
+    tests/backend/pass/core_iter_fold_sum_collect.vx
+    tests/backend/pass/core_iter_consumers.vx
+    tests/backend/pass/core_traits_for_usize.vx
+    tests/backend/pass/vec_iter_hands_out_references.vx
+    tests/backend/pass/a_linked_list_passes_the_cases_of_rusts_linked_list_tests.vx
+    tests/frontend/fail/failed_trait_bound_keeps_the_declared_return_type.vx
+    tests/frontend/fail/multiple_trait_bounds_all_hold.vx
+    tests/frontend/fail/types_that_are_not_send_or_sync.vx
 jobs:
   text:
     runs-on: ubuntu-26.04
@@ -33,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        change: [none, no-element-type, no-fall-through]
+        change: [none, no-copy-rule, no-mut-iterator, shared-iterator, no-item-of-mut-iterator, no-static-check, static-impl-bounds-only, no-method-check, no-unknown-skip, no-pkg-impl-check, no-scalar-result, only-the-first-bound]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/install-rust
@@ -44,18 +47,11 @@ jobs:
         run: python3 .github/probe/change.py ${{ matrix.change }} && git diff
       - run: cargo build --release --workspace
       - run: scripts/build_solver_library.sh target/release/vxc
-      - uses: actions/upload-artifact@v7
-        with:
-          name: vxc-${{ matrix.change }}
-          path: target/release/vxc
-          retention-days: 2
       - name: Each RUN line
         run: |
-          export PATH="$PWD/target/release:$PATH" VX_NO_AST_FALLBACK=1
+          export PATH="$PWD/target/release:$PATH"
           bash .github/probe/lines.sh $NEW $OLD || [ "${{ matrix.change }}" != none ]
       - if: ${{ !cancelled() && matrix.change == 'none' }}
-        run: ./target/release/vx-format --check $NEW
+        run: ./target/release/vx-format $NEW tests/frontend/fail/a_pkg_impl_from_another_package.vx; git diff --exit-code -- tests
       - if: ${{ !cancelled() }}
-        run: cargo test --release --lib flatten || [ "${{ matrix.change }}" != none ]
-      - if: ${{ !cancelled() && matrix.change == 'none' }}
-        run: cargo test --release -p vxc --test integration_test flat_corpus_sweep -- --nocapture
+        run: cargo test --release --lib bound || [ "${{ matrix.change }}" != none ]

@@ -785,7 +785,7 @@ fn lower_comptime_block<'c>(
 
 /// The pointee AST type of a pointer/borrow/ref (`*mut i32` -> `i32`), for recovering a dereference's
 /// loaded type. `None` for a non-pointer. (#242)
-fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
+pub(super) fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
     match ty {
         syntax::Type::Pointer(inner, ..)
         | syntax::Type::Borrow { inner, .. }
@@ -3123,16 +3123,6 @@ fn lower_failing_tasks_block<'c>(
     Ok((value, ty, after))
 }
 
-/// The type of a variable, a field, an element or a dereference. `None` for other expressions.
-pub(crate) fn type_of_place(gen: &MeliorGenerator, place: &Expr) -> Option<syntax::Type> {
-    match place {
-        Expr::Identifier(id) => ast_type_of_local(gen, gen.local_of(id)).cloned(),
-        Expr::MemberAccess(_) | Expr::IndexAccess(_) => gen.infer_ast_type(place),
-        Expr::Dereference(d) => d.ty.clone().or_else(|| gen.infer_ast_type(place)),
-        _ => None,
-    }
-}
-
 impl<'c> LowerToMelior<'c> for MemberAccessExpr {
     type Output = Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError>;
     fn lower(
@@ -3150,10 +3140,16 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
         // reference would give its own stack slot, and a field that holds a reference would give
         // its own address in the struct. So the value of the reference is lowered instead.
         let prev_lvalue = gen.is_lvalue_context;
-        let base_is_a_reference = matches!(
-            type_of_place(gen, base),
-            Some(syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..))
-        );
+        let base_is_a_reference = match &**base {
+            Expr::Identifier(id) => holds_a_reference(gen, gen.local_of(id)),
+            Expr::MemberAccess(_) => matches!(
+                gen.infer_ast_type(base),
+                Some(
+                    syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..)
+                )
+            ),
+            _ => false,
+        };
         if base_is_a_reference {
             gen.is_lvalue_context = false;
         }
@@ -5508,6 +5504,8 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
         gen.expected_type = outer_expected;
         let (mut match_val, mut match_ty, block) = scrutinee?;
         let mut matched_reference = None;
+        // The reference itself, when the scrutinee is one. A name arm gets it.
+        let mut scrutinee_address = None;
         // `match self` with `self : &Op`: the scrutinee is a pointer, and the arms read the
         // tag out of the enum it points at.
         if match_ty == gen.ptr_ty {
@@ -5519,6 +5517,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
                 if self.binds_references {
                     matched_reference = Some((match_val, subject_ty.clone()));
                 }
+                scrutinee_address = Some(match_val);
                 match_val = block
                     .append_operation(
                         OperationBuilder::new("llvm.load", gen.loc())
@@ -5615,6 +5614,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
             match_val,
             match_ty,
             matched_reference.as_ref(),
+            scrutinee_address,
             scrutinee_ty.as_ref(),
             block,
             merge_block,

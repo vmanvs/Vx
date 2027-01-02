@@ -188,6 +188,16 @@ fn is_callable(ty: &Type) -> bool {
     }
 }
 
+/// The type of a call that failed: `ty`, the type that the function declares for its result, when
+/// that is a scalar, such as the `i32` of `fn f<T>(x : &T) -> i32`. With no type, later checks
+/// report errors about the value.
+fn declared_scalar(ty: &Type) -> Type {
+    match ty {
+        Type::Scalar(_) if !ty.has_generic_params() => ty.clone(),
+        _ => Type::Unknown,
+    }
+}
+
 /// The byte index of the first `::` in `name` that is outside angle brackets.
 pub(crate) fn top_level_path_sep(name: &str) -> Option<usize> {
     let mut depth = 0i32;
@@ -2206,13 +2216,7 @@ impl<'a> TypeChecker<'a> {
                             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                         );
                     }
-                    // A call that fails still returns a scalar that the function declares, such
-                    // as the `i32` of `fn f<T>(x : &T) -> i32`. With no type, later checks
-                    // report errors about the value.
-                    let declared_scalar = match &generic_func.return_type {
-                        ty @ Type::Scalar(_) if !ty.has_generic_params() => ty.clone(),
-                        _ => Type::Unknown,
-                    };
+                    let declared_scalar = declared_scalar(&generic_func.return_type);
                     let ret = self.instantiate_generic_function_call(
                         generic_func,
                         origin_hash,
@@ -2465,6 +2469,55 @@ impl<'a> TypeChecker<'a> {
     fn trait_has_a_pkg_impl(&self, name: &str) -> bool {
         (self.env.impls.get(name))
             .is_some_and(|all| all.iter().any(|ib| ib.visibility != Visibility::Public))
+    }
+
+    /// Whether the type that `mapping` gives each of `generics` meets all its bounds. Reports
+    /// each bound that fails in the call of `callee` at `span`, and E5009 for each one that a
+    /// `pkg impl` of another package meets.
+    fn check_generic_bounds(
+        &mut self,
+        generics: &[decl::GenericParam],
+        mapping: &HashMap<crate::symbol::Symbol, Type>,
+        callee: &str,
+        span: &crate::syntax::Span,
+    ) -> bool {
+        let mut success = true;
+        for param in generics {
+            let decl::GenericParam::Type { name, bounds } = param else {
+                continue;
+            };
+            // An unknown type comes from an earlier error.
+            let Some(ty) = mapping.get(name).filter(|ty| **ty != Type::Unknown) else {
+                continue;
+            };
+            // Every bound has to hold, and every failing one is reported: told about
+            // only the first, a caller fixes it and is handed the next.
+            // A memory is not a type, so `Memory` is a kind rather than a trait to check.
+            for bound in bounds.iter().filter(|b| b.trait_name.as_ref() != "Memory") {
+                let bound = self.substitute_bound(bound, mapping);
+                if !self.bound_holds(&bound, ty) {
+                    success = false;
+                    if self.speculating {
+                        continue;
+                    }
+                    // For `Send` and `Sync`, say which field is the reason.
+                    let why = (self.env.thread_trait(&bound.trait_name))
+                        .and_then(|which| self.why_not_thread_trait(ty, which))
+                        .map(|why| format!(": {why}"))
+                        .unwrap_or_default();
+                    let bound = self.env.display_bound(&bound);
+                    self.errors.push(format!(
+                        "Type '{ty}' does not implement trait '{bound}' required by parameter \
+                         '{name}'{why}"
+                    ));
+                } else if self.trait_has_a_pkg_impl(&bound.trait_name) {
+                    if let Some(ib) = self.impl_for_bound(&bound, ty) {
+                        self.refuse_a_pkg_impl(ib, ty, ImplUse::Bound(callee), span);
+                    }
+                }
+            }
+        }
+        success
     }
 
     /// E5009 for each bound on the parameters of `ib` that a `pkg impl` meets for the code at
@@ -3586,8 +3639,8 @@ impl<'a> TypeChecker<'a> {
             ) {
                 return Type::Unknown;
             }
-            if let Some(ib) = chosen {
-                self.refuse_pkg_impls_for_impl_bounds(ib, &found_mapping, &shown, span);
+            if !self.check_generic_bounds(&found_generics, &found_mapping, &shown, span) {
+                return declared_scalar(&generic_func.return_type);
             }
 
             let mut modified_func = generic_func.clone();
@@ -3851,48 +3904,8 @@ impl<'a> TypeChecker<'a> {
         }
 
         if success {
-            for param in &generic_func.generics {
-                let g_name = param.name();
-                let bounds = match param {
-                    decl::GenericParam::Type { bounds, .. } => bounds.clone(),
-                    _ => Vec::new(),
-                };
-                // Every bound has to hold, and every failing one is reported: told about
-                // only the first, a caller fixes it and is handed the next.
-                // A memory is not a type, so `Memory` is a kind rather than a trait to check.
-                for bound in bounds
-                    .into_iter()
-                    .filter(|b| b.trait_name.as_ref() != "Memory")
-                {
-                    if let Some(concrete_ty) = mapping.get(g_name).cloned() {
-                        let bound = self.substitute_bound(&bound, &mapping);
-                        if !self.bound_holds(&bound, &concrete_ty) {
-                            if !self.speculating {
-                                // For `Send` and `Sync`, say which field is the reason.
-                                let why = self
-                                    .env
-                                    .thread_trait(&bound.trait_name)
-                                    .and_then(|which| {
-                                        self.why_not_thread_trait(&concrete_ty, which)
-                                    })
-                                    .map(|why| format!(": {why}"))
-                                    .unwrap_or_default();
-                                let bound_shown = self.env.display_bound(&bound);
-                                self.errors.push(format!(
-                                    "Type '{}' does not implement trait '{}' required by parameter '{}'{}",
-                                    concrete_ty, bound_shown, g_name, why
-                                ));
-                            }
-                            success = false;
-                        } else if self.trait_has_a_pkg_impl(&bound.trait_name) {
-                            if let Some(ib) = self.impl_for_bound(&bound, &concrete_ty) {
-                                let how = ImplUse::Bound(&generic_func.name);
-                                self.refuse_a_pkg_impl(ib, &concrete_ty, how, span);
-                            }
-                        }
-                    }
-                }
-            }
+            let callee = generic_func.name.as_ref();
+            success = self.check_generic_bounds(&generic_func.generics, &mapping, callee, span);
         }
 
         if success {
@@ -4973,6 +4986,19 @@ impl<'a> TypeChecker<'a> {
         if let Some(expected) = self.expected_type.clone() {
             self.unify_types(&generic_method.return_type, &expected, &mut mapping);
         }
+        // The choice of the impl checked the bounds on the parameters of the impl.
+        let own: Vec<_> = (generic_method.generics.iter())
+            .filter(|g| !ib.generics.iter().any(|b| b.name() == g.name()))
+            .cloned()
+            .collect();
+        let shown = format!(
+            "{}::{}",
+            impl_type_name(&ib.target_type),
+            generic_method.name
+        );
+        if !self.check_generic_bounds(&own, &mapping, &shown, &span) {
+            return (declared_scalar(&generic_method.return_type), obj.clone());
+        }
         let params: Vec<&Type> = generic_method.params.iter().map(|(_, t)| t).collect();
         self.resolve_projections_for(
             generic_method.name.as_ref(),
@@ -4991,22 +5017,19 @@ impl<'a> TypeChecker<'a> {
         // Rewrite AST from MethodCall to FunctionCall
         let mut call_args = vec![];
         if let Some(first_param) = method_func.params.first() {
-            let (param_layers, _) = Self::peel_receiver_refs(&first_param.1);
-            let (obj_layers, _) = Self::peel_receiver_refs(base_ty);
-            let param_is_ref = !param_layers.is_empty();
+            let param_is_ref =
+                matches!(first_param.1, Type::Borrow { .. } | Type::Pointer(_, _, _));
             let is_mut = match &first_param.1 {
                 Type::Borrow { is_mut: m, .. } => *m,
                 Type::Pointer(_, _, m) => *m,
                 _ => false,
             };
 
-            let obj_is_ref = !obj_layers.is_empty();
+            let obj_is_ref = matches!(base_ty, Type::Borrow { .. } | Type::Pointer(_, _, _));
             if param_is_ref && is_mut {
                 let method = generic_method.name.to_string();
                 let through_shared = if obj_is_ref {
-                    obj_layers
-                        .iter()
-                        .any(|l| matches!(l, Type::Borrow { is_mut: false, .. }))
+                    matches!(base_ty, Type::Borrow { is_mut: false, .. })
                 } else {
                     // `t[2].scale(..)` with `t : &Tensor<..>`.
                     self.shared_reference_in_named_place(obj).is_some()
@@ -5034,20 +5057,6 @@ impl<'a> TypeChecker<'a> {
                         ),
                         Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
                     );
-                } else if !self.speculating
-                    && obj_layers
-                        .iter()
-                        .any(|l| matches!(l, Type::Pointer(_, _, false)))
-                {
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E4006,
-                        format!(
-                            "`{method}` takes `&mut self`, and this calls it through a `*const` \
-                             pointer, which only allows reading. Use a `*mut` pointer to change \
-                             the memory"
-                        ),
-                        Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
-                    );
                 }
             }
 
@@ -5057,14 +5066,15 @@ impl<'a> TypeChecker<'a> {
                     is_mut,
                     span: Span::default(),
                 }));
+            } else if !param_is_ref && obj_is_ref {
+                // `self` by value, called through a reference or a raw pointer: `r.f()` is
+                // `f(*r)`.
+                call_args.push(Expr::Dereference(DereferenceExpr::new(
+                    Box::new((*obj).clone()),
+                    span,
+                )));
             } else {
-                // `r.f()` is `f(*r)` when `f` takes `self` by value, or takes `&self` and `r` is a
-                // reference to a reference.
-                let mut receiver = (*obj).clone();
-                for _ in param_layers.len()..obj_layers.len() {
-                    receiver = Expr::Dereference(DereferenceExpr::new(Box::new(receiver), span));
-                }
-                call_args.push(receiver);
+                call_args.push((*obj).clone());
             }
         } else {
             call_args.push((*obj).clone());
@@ -5130,20 +5140,6 @@ impl<'a> TypeChecker<'a> {
         (ret_ty, func_call)
     }
 
-    /// The references and raw pointers around the type of a receiver, from the outside in, and the
-    /// type that they lead to. `resolve_method_in_impls` looks through the same ones.
-    fn peel_receiver_refs(ty: &Type) -> (Vec<&Type>, &Type) {
-        let mut layers = Vec::new();
-        let mut target = ty;
-        while let Type::Borrow { inner, .. } | Type::Pointer(inner, _, _) | Type::Ref(inner, _) =
-            target
-        {
-            layers.push(target);
-            target = inner;
-        }
-        (layers, target)
-    }
-
     /// `r.f()` for a method `f` that takes `self` by value passes `*r`. A reference cannot give
     /// away a value that is not `Copy` (E4008).
     /// Whether `place` is an index, `a[i]`, or reaches one through fields, `a[i].f`.
@@ -5172,20 +5168,19 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_receiver_taken_through(&mut self, base_ty: &Type, method: &str, span: &Span) {
-        let (layers, target) = Self::peel_receiver_refs(base_ty);
-        match layers.last() {
-            Some(Type::Borrow { .. }) if target.is_linear() && !self.is_copy(target) => {
+        match base_ty {
+            Type::Borrow { inner, .. } if inner.is_linear() && !self.is_copy(inner) => {
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E4008,
                     format!(
                         "`{method}` takes `self` by value, so this call moves a value of type \
-                         `{target}` out from behind a reference, which does not own it. Call \
+                         `{inner}` out from behind a reference, which does not own it. Call \
                          `{method}` on the value itself, or on a clone of it"
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                 );
             }
-            Some(Type::Pointer(..)) => self.refuse_move_through_raw_pointer(target, true, span),
+            Type::Pointer(inner, _, _) => self.refuse_move_through_raw_pointer(inner, true, span),
             _ => {}
         }
     }
@@ -5300,7 +5295,10 @@ impl<'a> TypeChecker<'a> {
                 }
                 let errors_before_args = self.errors.inner.len();
                 let moved_before_args = self.moved_marks_before_arguments(receiver_place.as_ref());
-                let (_, receiver) = Self::peel_receiver_refs(&base_ty);
+                let receiver = match &base_ty {
+                    Type::Borrow { inner, .. } => &**inner,
+                    ty => ty,
+                };
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
                 let mut kept_by_arguments = Vec::new();
@@ -5654,9 +5652,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     // The method reads or changes the value that a raw pointer points at, as
                     // `p.field` does.
-                    let (layers, _) = Self::peel_receiver_refs(&base_ty);
-                    let through_raw = layers.iter().any(|l| matches!(l, Type::Pointer(..)));
-                    if through_raw && !self.speculating {
+                    if matches!(base_ty, Type::Pointer(..)) && !self.speculating {
                         let what = format!("Calling `{_method}` through a raw pointer");
                         self.require_unsafe_raw_access(&what, &method_span);
                     }

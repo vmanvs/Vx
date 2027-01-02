@@ -2605,10 +2605,13 @@ impl<'r> Lowerer<'r> {
                         FieldTy::Nominal(gid) => Some(*gid),
                         FieldTy::Scalar(e) => Some(scalar_gid(e)),
                         FieldTy::Vector(e, lanes) => Some(vector_gid(e, *lanes)),
-                        // A field that holds a pointer, a reference or a function.
-                        FieldTy::Opaque => Some(ptr_gid()),
-                        // A borrow of a tensor is the tensor itself.
-                        FieldTy::Tensor(..) => None,
+                        // A pointer field, such as the `*mut T` that `SharedCell<*mut T>` holds.
+                        FieldTy::Opaque
+                            if matches!(self.infer_ast_type(&b.expr), Some(Type::Pointer(..))) =>
+                        {
+                            Some(ptr_gid())
+                        }
+                        _ => None,
                     };
                     if let Some(gid) = addr_gid {
                         return Ok(Val {
@@ -2616,7 +2619,12 @@ impl<'r> Lowerer<'r> {
                             ty: LoweredTy::Ptr,
                         });
                     }
-                    self.load_field(parent_reg, &parent_gid, m.member.as_ref())?
+                    let v = self.load_field(parent_reg, &parent_gid, m.member.as_ref())?;
+                    // A pointer to an aggregate is the borrow itself.
+                    if matches!(v.ty, LoweredTy::Ptr) && self.agg_base_gid(&b.expr).is_ok() {
+                        return Ok(v);
+                    }
+                    v
                 } else {
                     self.lower_expr(&b.expr)?
                 };
@@ -3234,8 +3242,6 @@ impl<'r> Lowerer<'r> {
                     Some(Type::Tensor(el, dims[1..].to_vec(), place))
                 }
                 Some(Type::Tensor(el, dims, _)) if dims.len() == 1 => Some(Type::Scalar(el)),
-                // `p[i]` with `p : *mut T` is a `T`.
-                Some(Type::Pointer(inner, ..)) => Some(*inner),
                 // A tensor local has no AST type, but its binding gives the element.
                 None => self.tensor_number_at_in(ix, locals).map(Type::Scalar),
                 _ => None,
@@ -3451,45 +3457,41 @@ impl<'r> Lowerer<'r> {
                     return self.lower_agg_base_value(&place);
                 }
             }
-            // With `p : &&S`, `*p` is itself a reference, so the code below loads it.
-            if !matches!(
-                self.infer_ast_type(base),
-                Some(Type::Pointer(..) | Type::Borrow { .. } | Type::Ref(..))
-            ) {
-                let gid = self.agg_base_gid(base)?; // the pointee (Vec<T>)
-                let v = self.lower_expr(&d.expr)?; // lower the pointer, not the deref
-                if !matches!(v.ty, LoweredTy::Ptr) {
+            let gid = self.agg_base_gid(base)?; // the pointee (Vec<T>)
+            let v = self.lower_expr(&d.expr)?; // lower the pointer, not the deref
+            if !matches!(v.ty, LoweredTy::Ptr) {
+                return Err(Decline::TypeNotModelled {
+                    what: "an aggregate base that is not a pointer",
+                });
+            }
+            // A pointer loaded from a local does not say what it points to. The cast tells the
+            // emitter, so the field op can address the field.
+            let tagged = self.emit_typed(
+                Opcode::Cast,
+                v.reg,
+                Register(0),
+                LoweredTy::Aggregate(gid),
+                0,
+            );
+            return Ok((tagged.reg, gid));
+        }
+        // `p[i].field` with `p : *mut S`: address the element in place, so a write reaches it.
+        if let Expr::IndexAccess(ix) = base {
+            if let Some(ptr_ty @ Type::Pointer(..)) = self.infer_ast_type(&ix.base) {
+                let Some(LoweredTy::Aggregate(gid)) = self.pointer_elem_synth(&ptr_ty) else {
                     return Err(Decline::TypeNotModelled {
-                        what: "an aggregate base that is not a pointer",
+                        what: "a field of a pointer element that is not a struct",
                     });
-                }
-                // A pointer loaded from a local does not say what it points to. The cast tells
-                // the emitter, so the field op can address the field.
+                };
+                let place = self.lower_place(base)?;
                 let tagged = self.emit_typed(
                     Opcode::Cast,
-                    v.reg,
+                    place.reg,
                     Register(0),
                     LoweredTy::Aggregate(gid),
                     0,
                 );
                 return Ok((tagged.reg, gid));
-            }
-        }
-        // `p[i].field` with `p : *mut S`: address the element in place, so a write reaches it. With
-        // `p : *mut &mut S`, the element is a reference, so the code below loads it.
-        if let Expr::IndexAccess(ix) = base {
-            if let Some(ptr_ty @ Type::Pointer(..)) = self.infer_ast_type(&ix.base) {
-                if let Some(LoweredTy::Aggregate(gid)) = self.pointer_elem_synth(&ptr_ty) {
-                    let place = self.lower_place(base)?;
-                    let tagged = self.emit_typed(
-                        Opcode::Cast,
-                        place.reg,
-                        Register(0),
-                        LoweredTy::Aggregate(gid),
-                        0,
-                    );
-                    return Ok((tagged.reg, gid));
-                }
             }
         }
         // A field as a base. A by-value nested-aggregate field (`outer.inner.a`) is addressed with a
@@ -3749,14 +3751,19 @@ impl<'r> Lowerer<'r> {
             return self.lower_data_match(m, deref_to_pointee(&enum_ty), result);
         }
         let mut subj = self.lower_expr(&m.expr)?;
+        let subject_ty = self.infer_ast_type(&m.expr);
         // A reference to an enum with no payloads (`match self` with `self : &Op`) points to its
         // `i32` tag. Load the tag, as `*self` would.
         let through_a_reference = matches!(
-            self.infer_ast_type(&m.expr),
+            subject_ty,
             Some(Type::Borrow { ref inner, .. } | Type::Ref(ref inner, _) | Type::Pointer(ref inner, ..))
                 if matches!(lowered_ty(inner, self.registry), Some(LoweredTy::Scalar(ElementType::I32)))
         );
-        if matches!(subj.ty, LoweredTy::Ptr) && through_a_reference {
+        let loads_the_tag = matches!(subj.ty, LoweredTy::Ptr) && through_a_reference;
+        // The type of the subject that a name arm binds, so that `p.y` in the arm finds `p`'s
+        // struct. A loaded tag is not the reference any more.
+        let name_ty = if loads_the_tag { None } else { subject_ty };
+        if loads_the_tag {
             let zero =
                 self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0);
             subj = self.emit_typed(
@@ -3890,7 +3897,7 @@ impl<'r> Lowerer<'r> {
                 }
                 // An identifier arm is the default with the subject bound under the name.
                 crate::syntax::Pattern::Identifier(name, local) => {
-                    let local = self.declare(name, *local, None);
+                    let local = self.declare(name, *local, name_ty.clone());
                     self.scope.insert(local, Binding::Reg(subj.clone()));
                     self.lower_match_arm(&arm.body, result)?;
                     if !self.block_terminated() {
@@ -4184,16 +4191,29 @@ impl<'r> Lowerer<'r> {
                     break;
                 }
                 // The default with the subject under the name. The checker writes one for a `_`
-                // that must drop the payloads that the other arms did not take.
+                // that must drop the payloads that the other arms did not take. Through a
+                // reference, the name is the reference, as in Rust: `slot` is its pointer.
                 crate::syntax::Pattern::Identifier(name, local) => {
-                    let local = self.declare(name, *local, Some(enum_ty.clone()));
-                    self.scope.insert(
-                        local,
-                        Binding::Slot {
-                            reg: slot,
-                            ty: LoweredTy::Aggregate(gid),
-                        },
-                    );
+                    match self.infer_ast_type(&m.expr) {
+                        Some(reference @ Type::Borrow { .. }) => {
+                            let local = self.declare(name, *local, Some(reference));
+                            let pointer = Val {
+                                reg: slot,
+                                ty: LoweredTy::Ptr,
+                            };
+                            self.scope.insert(local, Binding::Reg(pointer));
+                        }
+                        _ => {
+                            let local = self.declare(name, *local, Some(enum_ty.clone()));
+                            self.scope.insert(
+                                local,
+                                Binding::Slot {
+                                    reg: slot,
+                                    ty: LoweredTy::Aggregate(gid),
+                                },
+                            );
+                        }
+                    }
                     self.lower_match_arm(&arm.body, result)?;
                     if !self.block_terminated() {
                         self.emit_effect(Opcode::Br, Register(0), Register(0), merge as u64);
@@ -8957,8 +8977,10 @@ impl<'r> Lowerer<'r> {
                     self.emit_effect(Opcode::FieldStore, base_reg, combined.reg, access);
                     return Ok(());
                 }
-                // Save the base and index registers so the read and write share one evaluation.
-                let indexed_place = if matches!(&a.lhs, Expr::IndexAccess(_)) {
+                // Evaluate the place once, so that the read and the write use one address: the
+                // base and index of `v[i]`, or the reference that `f()` gives in `*f()`.
+                let indexed_place = if matches!(&a.lhs, Expr::IndexAccess(_) | Expr::Dereference(_))
+                {
                     Some(self.lower_place(&a.lhs)?)
                 } else {
                     None

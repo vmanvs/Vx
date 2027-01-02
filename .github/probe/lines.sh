@@ -9,7 +9,7 @@ for f in "$@"; do
     done
   fi
   while IFS= read -r cmd; do
-    if out=$(timeout 120 bash -o pipefail -c "${cmd//%s/$f}" < /dev/null 2>&1); then echo "PASS $f: $cmd"; else echo "FAIL $f: $cmd"; echo "$out" | head -40; bad=1; fi
+    if out=$(timeout 120 bash -o pipefail -c "$(echo "$cmd" | sed "s#%t#/tmp/t.$$#g; s#%S#$(dirname "$f")#g; s#%s#$f#g")" < /dev/null 2>&1); then echo "PASS $f: $cmd"; else echo "FAIL $f: $cmd"; echo "$out" | head -40; bad=1; fi
   done < <(sed -n 's|^// RUN: ||p' "$f")
 done
 exit $bad
