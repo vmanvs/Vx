@@ -867,9 +867,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether code can store a reference in a value of type `ty` behind a `&`: the value holds a
-    /// `SharedCell<U>`, and a `U` can hold a reference. `Mutex<&i64>` does. `Mutex<i64>` does not,
-    /// and neither does a struct with an `AtomicI64` and a `&i64`. A `PhantomData<T>` counts as a
-    /// `T`, because a handle such as `Arc<T>` reaches its value through a raw pointer.
+    /// `SharedCell<U>`, and a `U` can hold a reference. A struct with a `SharedCell<&i64>` does. One
+    /// with a `SharedCell<i64>` and a `&i64` does not. A `PhantomData<T>` counts as a `T`, because a
+    /// handle such as `Arc<T>` reaches its value through a raw pointer.
     pub(crate) fn type_can_interior_write_reference(&self, ty: &Type) -> bool {
         self.type_can_interior_write_reference_in(ty, &mut std::collections::HashSet::new())
     }
@@ -1096,8 +1096,8 @@ impl<'a> TypeChecker<'a> {
             // A call that gets `&mut c` can store through a field `h : &mut Holder` of `c`. So
             // the store lands in `h` too, as for a reference read from `c`.
             let writes_through_a_field = self.type_can_write_reference(&target);
-            // `g` after `let mut g = m.lock()`. A `MutexGuard` writes to `m` through a raw pointer,
-            // so its type does not say that it can. A store through `g` lands in `m`.
+            // `g` after `let mut g = m.lock()`. The guard `g` writes to `m` through a raw pointer, so
+            // its type does not say that it can. A store through `g` lands in `m`.
             let guard = (self.holders_through_mut_reference(root).iter().skip(1))
                 .any(|h| self.local_can_interior_write_reference(h.local))
                 .then(|| self.holder_of_use(root));

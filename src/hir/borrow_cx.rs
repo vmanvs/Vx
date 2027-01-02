@@ -911,7 +911,7 @@ impl BorrowCx {
     /// Each variable that `borrower` holds a `&mut` borrow of: `h` after `let r = &mut h`. After
     /// `r = &mut a` in one branch of an `if` and `r = &mut b` in the other, both `a` and `b`.
     /// `holder_of` gives the holder of a borrowed variable. A `&` borrow counts too when `has_cell`
-    /// says that code can store a reference in the variable behind a `&`, as in a `Mutex<&i64>`.
+    /// says that code can store a reference in the variable behind a `&`, as in a `SharedCell<&i64>`.
     pub(crate) fn mut_borrowed_by(
         &self,
         borrower: &StoreHolder,

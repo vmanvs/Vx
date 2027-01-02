@@ -1477,7 +1477,7 @@ mod tests {
     #[test]
     fn a_store_behind_a_shared_reference_needs_a_cell_that_can_hold_a_reference() {
         let decls = "struct SharedCell<T> { v : T } struct PhantomData<T> {}
-            struct Cell<T> { v : SharedCell<T> } struct Mutex<T> { n : SharedCell<i64>, v : Cell<T> }
+            struct Cell<T> { v : SharedCell<T> } struct Lock<T> { n : SharedCell<i64>, v : Cell<T> }
             struct Slice<T> { ptr : *const T, borrows : PhantomData<&T> }
             struct Handle<T> { p : *const i64, shares : PhantomData<T> }
             struct Counted { n : SharedCell<i64>, r : &i64 } struct Vec<T> { data : *mut T }";
@@ -1487,8 +1487,8 @@ mod tests {
             ("&Handle<Cell<&i64>>", true),
             ("&Handle<Cell<i64>>", false),
             ("Handle<&Cell<&i64>>", true),
-            ("&Mutex<Slice<i64>>", true),
-            ("&Mutex<Vec<i64>>", false),
+            ("&Lock<Slice<i64>>", true),
+            ("&Lock<Vec<i64>>", false),
             ("&Handle<&Vec<i64>>", false),
             ("&Counted", false),
         ] {
