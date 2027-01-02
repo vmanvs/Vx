@@ -26,7 +26,7 @@
 // CHECK: Error[E5009] at {{.*}}main.vx:16:17: `Plan::eq` is a method of `pkg impl PartialEq for Plan`
 // CHECK: Error[E5009] at {{.*}}main.vx:18:14: `Option::clone` needs `Plan : Clone`, which `pkg impl Clone for Plan`
 // CHECK: Error[E5009] at {{.*}}main.vx:19:12: `Option::clone` needs `Plan : Clone`, which `pkg impl Clone for Plan`
-// CHECK: Error[E5009] at {{.*}}main.vx:21:11: `Scale::scaled` needs `Plan : Show`, which `pkg impl Show for Plan`
+// CHECK: Error[E5009] at {{.*}}main.vx:21:13: `Scale::scaled` needs `Plan : Show`, which `pkg impl Show for Plan`
 // CHECK: Error[E5009] at {{.*}}main.vx:22:11: `Scale::scaled` needs `Plan : Show`, which `pkg impl Show for Plan`
 // CHECK: 10 error(s) emitted
 //
